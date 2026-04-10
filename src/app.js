@@ -96,6 +96,7 @@ function startZoomAnim(additionalFactor, cx, cy) {
     ox:        cx,
     oy:        cy,
   };
+  zoomPending = true;
 }
 
 // ── Zoom debounce (wheel zoom) ────────────────────────────────────────────────
@@ -110,8 +111,9 @@ function scheduleZoomRender() {
 
 // ── RAF loop ──────────────────────────────────────────────────────────────────
 
-let panDirty  = false;
-let zoomDirty = false;
+let panDirty   = false;
+let zoomDirty  = false;
+let zoomPending = false;  // true while debounce or animation is in flight
 
 function makeRenderState() {
   return {
@@ -147,9 +149,10 @@ function rafLoop(timestamp) {
 
   // 2. Zoom render: bake CSS into canvas, start computing new tiles
   if (zoomDirty && !zoomAnim) {
-    zoomDirty = false;
-    panDirty  = false;
-    max_iter  = maxIter();
+    zoomDirty  = false;
+    zoomPending = false;
+    panDirty   = false;
+    max_iter   = maxIter();
 
     // Bake accumulated CSS transform into canvas pixels so the canvas shows the
     // zoomed image. New tiles will paint on top of this baked content.
@@ -159,8 +162,8 @@ function rafLoop(timestamp) {
     renderer.render(makeRenderState(), panX, panY);
     updateOverlay();
 
-  // 3. Pan / tile arrivals
-  } else if (panDirty || renderer.hasPendingPaints()) {
+  // 3. Pan / tile arrivals (only when no zoom is in flight)
+  } else if (!zoomPending && (panDirty || renderer.hasPendingPaints())) {
     panDirty = false;
 
     // Reset accumulated CSS pan translate; zoom animation may still drive cssScale.
@@ -288,6 +291,7 @@ function applyZoomWheel(factor, cx, cy) {
   }
 
   applyZoomState(factor, cx, cy);
+  zoomPending = true;
 
   // Accumulate CSS scale for visual feedback
   cssScale *= factor;

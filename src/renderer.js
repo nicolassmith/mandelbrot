@@ -233,7 +233,11 @@ export class Renderer {
       const offscreen = new OffscreenCanvas(TILE, TILE);
       offscreen.getContext('2d').putImageData(imageData, 0, 0);
       this._cacheSet(req.passKey, { epoch: msg.epoch, offscreen });
-      this._pendingPaints.add(req.passKey);
+      // Only schedule a paint for current-epoch tiles; stale arrivals update
+      // the cache for future repaints but must not disrupt an in-flight zoom.
+      if (msg.epoch === this._epoch) {
+        this._pendingPaints.add(req.passKey);
+      }
     }
 
     this._dispatch();
