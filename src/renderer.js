@@ -2,18 +2,22 @@
 //
 // Coordinate system:
 //  - world_origin_re/im: complex coordinate at world-pixel (0, 0).
-//    Set by the caller; changes only on zoom or resize. Pan-independent.
-//  - panX/panY (integer): world-pixel of the viewport top-left corner.
-//    Tile (tx,ty) paints at screen pixel (tx*TILE - panX, ty*TILE - panY).
-//  - Workers receive world_origin and compute:
-//      tile_origin = world_origin + [tx*TILE, ty*TILE] * pixel_size
-//    No panX/panY in the worker — tile complex coords are stable through panning.
-//  - Pan only changes panX/panY and triggers canvas repaint from cache.
-//  - Zoom bumps epoch, clears queue, re-enqueues all tiles.
-//  - Buffer: MARGIN extra tiles are kept loaded beyond each viewport edge.
+//    Pan-independent — tiles computed from this are valid through panning.
+//  - panX/panY (integer): world-pixel of viewport top-left.
+//    Tile (tx,ty) draws at screen (tx*TILE - panX, ty*TILE - panY).
+//
+// Zoom flow:
+//  1. Caller accumulates cssScale and calls bakeTransform() to bake it into pixels.
+//  2. render() is called: epoch++, tiles re-queued. Canvas shows baked content.
+//  3. New tiles arrive and are painted ON TOP of baked content via flush().
+//     (No full-clear between zoom and tile arrival — baked image persists.)
+//
+// Pan flow:
+//  flush() detects panX/panY change → full repaint from cache at new positions.
+//  New tiles paint on top incrementally.
 
 const TILE = 256;
-const MARGIN = 2;           // extra tile columns/rows beyond each viewport edge
+const MARGIN = 2;
 const MAX_CACHE = 1024;
 const MAX_WORKERS = Math.min(navigator.hardwareConcurrency || 4, 8);
 const PASSES = [1, 2, 3];
@@ -22,6 +26,9 @@ export class Renderer {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
+
+    // Scratch buffer for bakeTransform
+    this._bakeBuf = new OffscreenCanvas(1, 1);
 
     // Worker pool
     this._workers = [];
@@ -38,29 +45,55 @@ export class Renderer {
     this._cacheOrder = [];
 
     this._queue = [];
-    this._inflight = new Map();       // id → { workerIdx, passKey, epoch }
-    this._inflightKeys = new Set();   // "passKey:epoch" for O(1) dedup
+    this._inflight = new Map();
+    this._inflightKeys = new Set();
     this._nextId = 0;
-    this._pendingPaints = true;
+
+    // Set of passKeys that have new tile data ready to paint.
+    // flush() paints these ON TOP of existing canvas content (no full-clear).
+    this._pendingPaints = new Set();
 
     this._epoch = 0;
     this._state = null;
     this._lastEnqueuedRange = null;
 
-    // Current viewport offset (integer world-pixels)
     this.panX = 0;
     this.panY = 0;
 
-    // Dark background
     this.ctx.fillStyle = '#111';
     this.ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
 
   // ── Public API ──────────────────────────────────────────────────────────────
 
+  // Bake the current CSS visual transform into canvas pixels so the canvas
+  // already shows the correct (approximately) content when the CSS is reset.
+  // CSS transform was: transformOrigin=(ox,oy), transform=translate(dx,dy) scale(s)
+  // Equivalent canvas affine: setTransform(s, 0, 0, s, dx*s+ox*(1-s), dy*s+oy*(1-s))
+  bakeTransform(dx, dy, scale, ox, oy) {
+    if (dx === 0 && dy === 0 && scale === 1) return;
+
+    const { canvas, ctx } = this;
+    const w = canvas.width, h = canvas.height;
+
+    this._bakeBuf.width  = w;
+    this._bakeBuf.height = h;
+    this._bakeBuf.getContext('2d').drawImage(canvas, 0, 0);
+
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, w, h);
+    ctx.setTransform(scale, 0, 0, scale,
+      dx * scale + ox * (1 - scale),
+      dy * scale + oy * (1 - scale));
+    ctx.drawImage(this._bakeBuf, 0, 0);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+  }
+
   // Called on zoom or resize: new epoch, clears queue, re-enqueues all tiles.
-  // state: { world_origin_re_hi/lo, world_origin_im_hi/lo, zoom_factor, max_iter, canvas_w, canvas_h }
+  // Does NOT repaint the canvas — caller has already baked the CSS transform.
+  // Only repaints if canvas size changed (browser clears canvas on resize).
   render(state, panX, panY) {
+    const prev = this._state;
     this._state = { ...state };
     this.panX = panX;
     this.panY = panY;
@@ -68,13 +101,19 @@ export class Renderer {
     this._epoch++;
     this._queue = [];
     this._lastEnqueuedRange = null;
+    this._pendingPaints.clear();
     this._enqueueVisible(state, panX, panY);
-    this._pendingPaints = true;
+
+    // Canvas is cleared by browser on resize — repaint from cache immediately
+    if (!prev || prev.canvas_w !== state.canvas_w || prev.canvas_h !== state.canvas_h) {
+      this._repaintCanvas();
+    }
+
     this._dispatch();
   }
 
-  // Called every RAF frame. Repaints canvas at current panX/panY.
-  // Also enqueues newly visible tiles if pan moved toward buffer edge.
+  // Called every RAF frame. Paints newly arrived tiles on top of existing content.
+  // On pan change: full repaint from cache at new positions (clears then repaints).
   flush(panX, panY) {
     if (!this._state) return;
 
@@ -82,18 +121,26 @@ export class Renderer {
     this.panX = panX;
     this.panY = panY;
 
-    if (panChanged && this._needsNewTiles(panX, panY)) {
-      this._enqueueVisible(this._state, panX, panY);
-      this._dispatch();
-    }
-
-    if (this._pendingPaints || panChanged) {
+    if (panChanged) {
+      if (this._needsNewTiles(panX, panY)) {
+        this._enqueueVisible(this._state, panX, panY);
+        this._dispatch();
+      }
+      // Full repaint: tiles need to move to new screen positions
       this._repaintCanvas();
-      this._pendingPaints = false;
+      this._pendingPaints.clear();
+    } else if (this._pendingPaints.size > 0) {
+      // Paint only the newly arrived tiles ON TOP of existing canvas content.
+      // This preserves the baked zoom image and streams new tiles over it.
+      for (const pk of this._pendingPaints) {
+        const parts = pk.split(':');
+        this._paintBestTile(parseInt(parts[0], 10), parseInt(parts[1], 10));
+      }
+      this._pendingPaints.clear();
     }
   }
 
-  hasPendingPaints() { return this._pendingPaints; }
+  hasPendingPaints() { return this._pendingPaints.size > 0; }
 
   // ── Private ─────────────────────────────────────────────────────────────────
 
@@ -122,7 +169,6 @@ export class Renderer {
     this._lastEnqueuedRange = range;
     const { txMin, tyMin, txMax, tyMax } = range;
 
-    // Center tile for priority ordering
     const centerTx = Math.floor((panX + state.canvas_w / 2) / TILE);
     const centerTy = Math.floor((panY + state.canvas_h / 2) / TILE);
 
@@ -160,7 +206,6 @@ export class Renderer {
         type: 'tile', id,
         tx: req.tx, ty: req.ty,
         epoch: this._epoch, pass: req.pass,
-        // world_origin is the complex at world-pixel (0,0). No panX needed in worker.
         world_origin_re_hi: s.world_origin_re_hi,
         world_origin_re_lo: s.world_origin_re_lo,
         world_origin_im_hi: s.world_origin_im_hi,
@@ -188,7 +233,7 @@ export class Renderer {
       const offscreen = new OffscreenCanvas(TILE, TILE);
       offscreen.getContext('2d').putImageData(imageData, 0, 0);
       this._cacheSet(req.passKey, { epoch: msg.epoch, offscreen });
-      this._pendingPaints = true;
+      this._pendingPaints.add(req.passKey);
     }
 
     this._dispatch();

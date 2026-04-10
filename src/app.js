@@ -1,25 +1,25 @@
 // Application state, navigation, and UI wiring.
 //
-// Coordinate architecture:
-//  - world_origin_re/im: complex coordinate at world-pixel (0, 0). Changes only
-//    on zoom or resize. Pan-independent — tiles computed from this are stable.
-//  - panX/panY (integer): world-pixel coords of the viewport top-left corner.
-//    Screen pixel (sx, sy) = world-pixel (sx + panX, sy + panY).
-//    Tile (tx,ty) paints at screen (tx*TILE - panX, ty*TILE - panY).
-//  - Complex at world-pixel (wx,wy):  re = world_origin_re + wx * pixel_size
-//                                     im = world_origin_im - wy * pixel_size
-//  - Displayed center (screen center = world-pixel (panX+cw/2, panY+ch/2)):
-//    center_re = world_origin_re + (panX + cw/2) * pixel_size
+// Zoom smoothness design:
+//  - Wheel zoom: CSS scale accumulates while scrolling. After 150ms of silence,
+//    bakeTransform() bakes the CSS scale into canvas pixels, CSS resets, and
+//    renderer.render() starts computing new tiles on top of the baked image.
+//  - Discrete zoom (buttons, dblclick): animate CSS scale from current→target
+//    over 250ms (cubic ease-out), then bake + render.
+//  - In both cases, new tiles stream IN on top of the baked image (no full-clear
+//    between zoom and tile arrival), so the image refines smoothly.
 //
-// Pan: only updates panX/panY. No recomputation. Instant CSS translate feedback.
-// Zoom: updates world_origin (DD) + epoch++. CSS scale feedback first.
+// Pan smoothness design (unchanged from previous version):
+//  - Pan updates panX/panY (integer world-pixel offset) + CSS translate.
+//  - RAF resets CSS translate, repaints canvas at new pan position from cache.
+//  - New tile buffer (MARGIN=2) ensures edges stay filled during pan.
 
 import { Renderer } from './renderer.js';
-import { dd_add, dd_sub, dd_scale } from './precision.js';
+import { dd_add } from './precision.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
-// Complex coordinate at world-pixel (0, 0). DD precision for deep zoom.
+// Complex coordinate at world-pixel (0, 0). DD precision. Pan-independent.
 // Changes only on zoom or resize.
 let world_origin_re = [-0.5, 0.0];
 let world_origin_im = [ 0.0, 0.0];
@@ -29,8 +29,8 @@ let max_iter = 100;
 let canvas_w = 1;
 let canvas_h = 1;
 
-// Viewport position: integer world-pixel coords of the top-left corner of screen.
-// panX/panY are always integers to keep drawImage calls pixel-sharp.
+// Integer world-pixel offset of viewport top-left.
+// Screen pixel (sx,sy) = world-pixel (sx+panX, sy+panY).
 let panX = 0;
 let panY = 0;
 
@@ -47,15 +47,15 @@ function maxIter() {
 const canvas = document.getElementById('canvas');
 const renderer = new Renderer(canvas);
 
-// ── CSS transform for instant feedback ───────────────────────────────────────
-// Pan: CSS translate gives zero-latency visual response before RAF repaints.
-// Zoom: CSS scale before new tiles are ready.
+// ── CSS visual feedback ───────────────────────────────────────────────────────
 
-let cssDx = 0;    // accumulated CSS translate since last RAF repaint
-let cssDy = 0;
+// Pan accumulates into cssDx/cssDy. Zoom accumulates into cssScale.
+// applyCSS() writes a single combined transform to the canvas element.
+let cssDx    = 0;
+let cssDy    = 0;
 let cssScale = 1;
-let cssOx = 0;
-let cssOy = 0;
+let cssOx    = 0;  // zoom origin
+let cssOy    = 0;
 
 function applyCSS() {
   if (cssDx === 0 && cssDy === 0 && cssScale === 1) {
@@ -64,13 +64,54 @@ function applyCSS() {
     return;
   }
   canvas.style.transformOrigin = `${cssOx}px ${cssOy}px`;
-  canvas.style.transform = `translate(${cssDx}px, ${cssDy}px) scale(${cssScale})`;
+  canvas.style.transform = `translate(${cssDx}px,${cssDy}px) scale(${cssScale})`;
+}
+
+function resetCSS() {
+  cssDx = 0; cssDy = 0; cssScale = 1;
+  canvas.style.transform = '';
+  canvas.style.transformOrigin = '';
+}
+
+// ── Zoom animation (discrete zooms only) ─────────────────────────────────────
+
+let zoomAnim = null;  // { t0, duration, fromScale, toScale, ox, oy }
+
+const ZOOM_ANIM_MS = 250;
+
+function startZoomAnim(additionalFactor, cx, cy) {
+  // If an animation is already running, snap it to its target first
+  if (zoomAnim) {
+    cssScale = zoomAnim.toScale;
+    cssOx    = zoomAnim.ox;
+    cssOy    = zoomAnim.oy;
+    applyCSS();
+  }
+
+  zoomAnim = {
+    t0:        performance.now(),
+    duration:  ZOOM_ANIM_MS,
+    fromScale: cssScale,
+    toScale:   cssScale * additionalFactor,
+    ox:        cx,
+    oy:        cy,
+  };
+}
+
+// ── Zoom debounce (wheel zoom) ────────────────────────────────────────────────
+
+let zoomTimer = null;
+const ZOOM_DEBOUNCE_MS = 150;
+
+function scheduleZoomRender() {
+  zoomTimer = null;
+  zoomDirty = true;
 }
 
 // ── RAF loop ──────────────────────────────────────────────────────────────────
 
-let panDirty  = false;   // pan changed — flush canvas at new panX/panY
-let zoomDirty = false;   // zoom/resize — full render() needed
+let panDirty  = false;
+let zoomDirty = false;
 
 function makeRenderState() {
   return {
@@ -85,25 +126,46 @@ function makeRenderState() {
   };
 }
 
-function rafLoop() {
-  if (zoomDirty) {
+function rafLoop(timestamp) {
+  // 1. Drive discrete zoom animation (cubic ease-out in log-scale)
+  if (zoomAnim) {
+    const t = Math.min((timestamp - zoomAnim.t0) / zoomAnim.duration, 1);
+    const eased = 1 - (1 - t) * (1 - t) * (1 - t);
+    // Exponential interpolation keeps zoom speed perceptually constant
+    cssScale = zoomAnim.fromScale * Math.pow(zoomAnim.toScale / zoomAnim.fromScale, eased);
+    cssOx = zoomAnim.ox;
+    cssOy = zoomAnim.oy;
+    applyCSS();
+
+    if (t >= 1) {
+      cssScale = zoomAnim.toScale;
+      zoomAnim = null;
+      // Animation done: bake + render
+      zoomDirty = true;
+    }
+  }
+
+  // 2. Zoom render: bake CSS into canvas, start computing new tiles
+  if (zoomDirty && !zoomAnim) {
     zoomDirty = false;
     panDirty  = false;
-    max_iter = maxIter();
+    max_iter  = maxIter();
 
-    cssScale = 1; cssDx = 0; cssDy = 0;
-    canvas.style.transform = '';
-    canvas.style.transformOrigin = '';
+    // Bake accumulated CSS transform into canvas pixels so the canvas shows the
+    // zoomed image. New tiles will paint on top of this baked content.
+    renderer.bakeTransform(cssDx, cssDy, cssScale, cssOx, cssOy);
+    resetCSS();
 
     renderer.render(makeRenderState(), panX, panY);
     updateOverlay();
 
+  // 3. Pan / tile arrivals
   } else if (panDirty || renderer.hasPendingPaints()) {
     panDirty = false;
 
+    // Reset accumulated CSS pan translate; zoom animation may still drive cssScale.
     cssDx = 0; cssDy = 0;
-    canvas.style.transform = '';
-    canvas.style.transformOrigin = '';
+    applyCSS();
 
     renderer.flush(panX, panY);
     updateOverlay();
@@ -121,20 +183,15 @@ function onResize() {
   const h = window.innerHeight;
 
   if (canvas_w > 1) {
-    // Keep displayed center at the same complex point.
+    // Keep displayed center at same complex point.
     // Screen center was at world-pixel (panX + canvas_w/2, panY + canvas_h/2).
-    // pixel_size changes because canvas_w changes: ps_new = 4/zoom/w.
-    // Keep (panX_new + w/2) * ps_new = (panX + canvas_w/2) * ps_old
-    // => panX_new = (panX + canvas_w/2) * (canvas_w/w) - w/2
-    // For Y: pixel_size doesn't change with height (only canvas_w matters),
-    // so keep world-pixel Y of center constant:
-    // panY_new + h/2 = panY + canvas_h/2  =>  panY_new = panY + (canvas_h - h)/2
+    // pixel_size changes (= 4/zoom/w), keep center world-pixel mapped correctly:
+    // panX_new + w/2 = (panX + canvas_w/2) * (canvas_w/w)
     const centerWx = panX + canvas_w / 2;
     panX = Math.round(centerWx * (canvas_w / w) - w / 2);
     panY = Math.round(panY + (canvas_h - h) / 2);
   } else {
-    // First call: place viewport so screen center = world-pixel (0, 0)
-    // world_origin is the complex at world-pixel (0,0) = (-0.5, 0i)
+    // First call: screen center = world-pixel (0,0) = complex (-0.5, 0i)
     panX = Math.round(-w / 2);
     panY = Math.round(-h / 2);
   }
@@ -151,7 +208,7 @@ onResize();
 
 // ── Pan ───────────────────────────────────────────────────────────────────────
 
-let pointers = new Map();
+let pointers    = new Map();
 let lastPinchDist = null;
 
 canvas.addEventListener('pointerdown', (e) => {
@@ -171,22 +228,21 @@ canvas.addEventListener('pointermove', (e) => {
     const pts = [...pointers.values()];
     const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
     if (lastPinchDist !== null && dist > 0) {
-      applyZoom(dist / lastPinchDist, canvas_w / 2, canvas_h / 2);
+      applyZoomWheel(dist / lastPinchDist, canvas_w / 2, canvas_h / 2);
     }
     lastPinchDist = dist;
 
   } else if (pointers.size === 1) {
     lastPinchDist = null;
 
-    // Pan: shift viewport in world-pixel space (integer deltas)
     panX -= dx;
     panY -= dy;
 
-    // Immediate CSS translate feedback (compositor thread — zero JS paint cost)
+    // Immediate CSS translate feedback (compositor thread)
     cssDx += dx;
     cssDy += dy;
-    cssOx = canvas_w / 2;
-    cssOy = canvas_h / 2;
+    cssOx  = canvas_w / 2;
+    cssOy  = canvas_h / 2;
     applyCSS();
 
     panDirty = true;
@@ -201,49 +257,75 @@ canvas.addEventListener('pointercancel', (e) => {
   pointers.delete(e.pointerId);
 });
 
-// ── Zoom ──────────────────────────────────────────────────────────────────────
+// ── Zoom state update (pure math — no CSS, no rendering) ─────────────────────
 
-function applyZoom(factor, cx, cy) {
+function applyZoomState(factor, cx, cy) {
   const ps_old = pixelSize();
-  zoom_factor = Math.max(zoom_factor * factor, 0.5);
+  zoom_factor  = Math.max(zoom_factor * factor, 0.5);
   const ps_new = pixelSize();
 
-  // World-pixel coordinates of the zoom focus point.
-  // Screen pixel (cx, cy) = world-pixel (cx + panX, cy + panY).
+  // World-pixel under the zoom focus point
   const wx = cx + panX;
   const wy = cy + panY;
 
-  // Keep the complex point at (wx, wy) fixed as we change pixel size.
-  // c_re = world_origin_re + wx * ps_old  (before zoom)
-  // c_re = world_origin_re_new + wx * ps_new  (after zoom, same c_re)
-  // => world_origin_re_new = world_origin_re + wx * (ps_old - ps_new)
+  // Shift world_origin so the complex point at (wx, wy) stays fixed.
+  // world_origin_re_new = world_origin_re + wx*(ps_old - ps_new)
   const dps = ps_old - ps_new;
-  world_origin_re = dd_add(world_origin_re, [wx * dps, 0.0]);
+  world_origin_re = dd_add(world_origin_re, [ wx * dps, 0.0]);
   world_origin_im = dd_add(world_origin_im, [-wy * dps, 0.0]);
+}
 
-  // CSS scale for instant visual feedback
+// ── Wheel zoom (debounced; CSS scale accumulates while scrolling) ─────────────
+
+function applyZoomWheel(factor, cx, cy) {
+  // Snap any running discrete animation before composing
+  if (zoomAnim) {
+    cssScale = zoomAnim.toScale;
+    cssOx    = zoomAnim.ox;
+    cssOy    = zoomAnim.oy;
+    applyCSS();
+    zoomAnim = null;
+  }
+
+  applyZoomState(factor, cx, cy);
+
+  // Accumulate CSS scale for visual feedback
   cssScale *= factor;
   cssOx = cx;
   cssOy = cy;
   applyCSS();
 
-  zoomDirty = true;
+  // Debounce: wait until the user pauses, then bake + render
+  clearTimeout(zoomTimer);
+  zoomTimer = setTimeout(scheduleZoomRender, ZOOM_DEBOUNCE_MS);
 }
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  applyZoom(Math.pow(1.003, -e.deltaY), e.clientX, e.clientY);
+  applyZoomWheel(Math.pow(1.003, -e.deltaY), e.clientX, e.clientY);
 }, { passive: false });
 
+// ── Discrete zoom (animated) ──────────────────────────────────────────────────
+
+function applyZoomDiscrete(factor, cx, cy) {
+  // Cancel any pending wheel debounce
+  clearTimeout(zoomTimer);
+  zoomTimer = null;
+
+  applyZoomState(factor, cx, cy);
+  startZoomAnim(factor, cx, cy);
+  // zoomDirty will be set when the animation ends
+}
+
 canvas.addEventListener('dblclick', (e) => {
-  applyZoom(4, e.clientX, e.clientY);
+  applyZoomDiscrete(4, e.clientX, e.clientY);
 });
 
 document.getElementById('btn-zoom-in').addEventListener('click', () => {
-  applyZoom(2, canvas_w / 2, canvas_h / 2);
+  applyZoomDiscrete(2, canvas_w / 2, canvas_h / 2);
 });
 document.getElementById('btn-zoom-out').addEventListener('click', () => {
-  applyZoom(0.5, canvas_w / 2, canvas_h / 2);
+  applyZoomDiscrete(0.5, canvas_w / 2, canvas_h / 2);
 });
 
 // ── Overlay ───────────────────────────────────────────────────────────────────
@@ -261,12 +343,9 @@ function formatCoord(val) {
 }
 
 function updateOverlay() {
-  // Displayed center = complex at screen center = world-pixel (panX+cw/2, panY+ch/2)
   const ps = pixelSize();
-  const center_re = world_origin_re[0] + world_origin_re[1]
-    + (panX + canvas_w / 2) * ps;
-  const center_im = world_origin_im[0] + world_origin_im[1]
-    - (panY + canvas_h / 2) * ps;
+  const center_re = world_origin_re[0] + world_origin_re[1] + (panX + canvas_w / 2) * ps;
+  const center_im = world_origin_im[0] + world_origin_im[1] - (panY + canvas_h / 2) * ps;
 
   elRe.textContent   = formatCoord(center_re);
   elIm.textContent   = formatCoord(center_im);
