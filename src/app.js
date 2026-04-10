@@ -1,39 +1,45 @@
 // Application state, navigation, and UI wiring.
 //
-// Architecture:
-//  - "panX/panY" track the world-pixel offset of the viewport from the tile grid.
-//    Tile (tx,ty) appears on screen at (tx*TILE - panX, ty*TILE - panY).
-//  - Pan updates panX/panY and applies a CSS translate for zero-cost instant feedback.
-//    The RAF loop repaints the canvas at the new offset (no recomputation).
-//  - renderer.render() is only called on zoom or resize (new epoch, new tile requests).
-//  - Zoom applies CSS scale first (instant feedback), then calls render() for new tiles.
+// Coordinate architecture:
+//  - world_origin_re/im: complex coordinate at world-pixel (0, 0). Changes only
+//    on zoom or resize. Pan-independent — tiles computed from this are stable.
+//  - panX/panY (integer): world-pixel coords of the viewport top-left corner.
+//    Screen pixel (sx, sy) = world-pixel (sx + panX, sy + panY).
+//    Tile (tx,ty) paints at screen (tx*TILE - panX, ty*TILE - panY).
+//  - Complex at world-pixel (wx,wy):  re = world_origin_re + wx * pixel_size
+//                                     im = world_origin_im - wy * pixel_size
+//  - Displayed center (screen center = world-pixel (panX+cw/2, panY+ch/2)):
+//    center_re = world_origin_re + (panX + cw/2) * pixel_size
+//
+// Pan: only updates panX/panY. No recomputation. Instant CSS translate feedback.
+// Zoom: updates world_origin (DD) + epoch++. CSS scale feedback first.
 
 import { Renderer } from './renderer.js';
-import { dd_add } from './precision.js';
+import { dd_add, dd_sub, dd_scale } from './precision.js';
 
 // ── State ─────────────────────────────────────────────────────────────────────
 
-const state = {
-  center_re_hi: -0.5,
-  center_re_lo:  0.0,
-  center_im_hi:  0.0,
-  center_im_lo:  0.0,
-  zoom_factor:   1.0,
-  max_iter:      100,
-  canvas_w:      1,
-  canvas_h:      1,
-};
+// Complex coordinate at world-pixel (0, 0). DD precision for deep zoom.
+// Changes only on zoom or resize.
+let world_origin_re = [-0.5, 0.0];
+let world_origin_im = [ 0.0, 0.0];
 
-// World-pixel pan offset: tile (tx,ty) renders at (tx*TILE - panX, ty*TILE - panY).
+let zoom_factor = 1.0;
+let max_iter = 100;
+let canvas_w = 1;
+let canvas_h = 1;
+
+// Viewport position: integer world-pixel coords of the top-left corner of screen.
+// panX/panY are always integers to keep drawImage calls pixel-sharp.
 let panX = 0;
 let panY = 0;
 
 function pixelSize() {
-  return 4.0 / state.zoom_factor / state.canvas_w;
+  return 4.0 / zoom_factor / canvas_w;
 }
 
 function maxIter() {
-  return Math.min(Math.floor(100 + 50 * Math.log2(Math.max(state.zoom_factor, 1))), 5000);
+  return Math.min(Math.floor(100 + 50 * Math.log2(Math.max(zoom_factor, 1))), 5000);
 }
 
 // ── Renderer ──────────────────────────────────────────────────────────────────
@@ -42,8 +48,10 @@ const canvas = document.getElementById('canvas');
 const renderer = new Renderer(canvas);
 
 // ── CSS transform for instant feedback ───────────────────────────────────────
+// Pan: CSS translate gives zero-latency visual response before RAF repaints.
+// Zoom: CSS scale before new tiles are ready.
 
-let cssDx = 0;
+let cssDx = 0;    // accumulated CSS translate since last RAF repaint
 let cssDy = 0;
 let cssScale = 1;
 let cssOx = 0;
@@ -61,20 +69,33 @@ function applyCSS() {
 
 // ── RAF loop ──────────────────────────────────────────────────────────────────
 
-let panDirty  = false;
-let zoomDirty = false;
+let panDirty  = false;   // pan changed — flush canvas at new panX/panY
+let zoomDirty = false;   // zoom/resize — full render() needed
+
+function makeRenderState() {
+  return {
+    world_origin_re_hi: world_origin_re[0],
+    world_origin_re_lo: world_origin_re[1],
+    world_origin_im_hi: world_origin_im[0],
+    world_origin_im_lo: world_origin_im[1],
+    zoom_factor,
+    max_iter,
+    canvas_w,
+    canvas_h,
+  };
+}
 
 function rafLoop() {
   if (zoomDirty) {
     zoomDirty = false;
     panDirty  = false;
-    state.max_iter = maxIter();
+    max_iter = maxIter();
 
-    cssDx = 0; cssDy = 0; cssScale = 1;
+    cssScale = 1; cssDx = 0; cssDy = 0;
     canvas.style.transform = '';
     canvas.style.transformOrigin = '';
 
-    renderer.render({ ...state }, panX, panY);
+    renderer.render(makeRenderState(), panX, panY);
     updateOverlay();
 
   } else if (panDirty || renderer.hasPendingPaints()) {
@@ -99,23 +120,29 @@ function onResize() {
   const w = window.innerWidth;
   const h = window.innerHeight;
 
-  if (state.canvas_w > 1) {
-    // Keep complex center fixed: adjust pan so center screen pixel stays at same world-pixel.
-    // panX_new + w_new/2 = panX_old + w_old/2  →  panX_new = panX_old - (w_new - w_old)/2
-    panX -= (w - state.canvas_w) / 2;
-    panY -= (h - state.canvas_h) / 2;
+  if (canvas_w > 1) {
+    // Keep displayed center at the same complex point.
+    // Screen center was at world-pixel (panX + canvas_w/2, panY + canvas_h/2).
+    // pixel_size changes because canvas_w changes: ps_new = 4/zoom/w.
+    // Keep (panX_new + w/2) * ps_new = (panX + canvas_w/2) * ps_old
+    // => panX_new = (panX + canvas_w/2) * (canvas_w/w) - w/2
+    // For Y: pixel_size doesn't change with height (only canvas_w matters),
+    // so keep world-pixel Y of center constant:
+    // panY_new + h/2 = panY + canvas_h/2  =>  panY_new = panY + (canvas_h - h)/2
+    const centerWx = panX + canvas_w / 2;
+    panX = Math.round(centerWx * (canvas_w / w) - w / 2);
+    panY = Math.round(panY + (canvas_h - h) / 2);
   } else {
-    // First call: place viewport so screen center = world-pixel (0,0).
-    // With panX = -w/2: tile (tx,ty) screen x = tx*TILE - panX = tx*TILE + w/2.
-    // Tile 0 starts at screen center; tiles tile toward both edges symmetrically.
-    panX = -w / 2;
-    panY = -h / 2;
+    // First call: place viewport so screen center = world-pixel (0, 0)
+    // world_origin is the complex at world-pixel (0,0) = (-0.5, 0i)
+    panX = Math.round(-w / 2);
+    panY = Math.round(-h / 2);
   }
 
   canvas.width  = w;
   canvas.height = h;
-  state.canvas_w = w;
-  state.canvas_h = h;
+  canvas_w = w;
+  canvas_h = h;
   zoomDirty = true;
 }
 
@@ -144,22 +171,22 @@ canvas.addEventListener('pointermove', (e) => {
     const pts = [...pointers.values()];
     const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
     if (lastPinchDist !== null && dist > 0) {
-      applyZoom(dist / lastPinchDist, state.canvas_w / 2, state.canvas_h / 2);
+      applyZoom(dist / lastPinchDist, canvas_w / 2, canvas_h / 2);
     }
     lastPinchDist = dist;
 
   } else if (pointers.size === 1) {
     lastPinchDist = null;
 
-    // Pan: shift world-pixel offset (dragging right = moving viewport left = panX decreases)
+    // Pan: shift viewport in world-pixel space (integer deltas)
     panX -= dx;
     panY -= dy;
 
-    // Immediate CSS feedback
+    // Immediate CSS translate feedback (compositor thread — zero JS paint cost)
     cssDx += dx;
     cssDy += dy;
-    cssOx = state.canvas_w / 2;
-    cssOy = state.canvas_h / 2;
+    cssOx = canvas_w / 2;
+    cssOy = canvas_h / 2;
     applyCSS();
 
     panDirty = true;
@@ -177,26 +204,24 @@ canvas.addEventListener('pointercancel', (e) => {
 // ── Zoom ──────────────────────────────────────────────────────────────────────
 
 function applyZoom(factor, cx, cy) {
-  // Pixel size before and after
-  const ps_before = pixelSize();
+  const ps_old = pixelSize();
+  zoom_factor = Math.max(zoom_factor * factor, 0.5);
+  const ps_new = pixelSize();
 
-  state.zoom_factor = Math.max(state.zoom_factor * factor, 0.5);
+  // World-pixel coordinates of the zoom focus point.
+  // Screen pixel (cx, cy) = world-pixel (cx + panX, cy + panY).
+  const wx = cx + panX;
+  const wy = cy + panY;
 
-  const ps_after = pixelSize();
+  // Keep the complex point at (wx, wy) fixed as we change pixel size.
+  // c_re = world_origin_re + wx * ps_old  (before zoom)
+  // c_re = world_origin_re_new + wx * ps_new  (after zoom, same c_re)
+  // => world_origin_re_new = world_origin_re + wx * (ps_old - ps_new)
+  const dps = ps_old - ps_new;
+  world_origin_re = dd_add(world_origin_re, [wx * dps, 0.0]);
+  world_origin_im = dd_add(world_origin_im, [-wy * dps, 0.0]);
 
-  // Keep the complex point under screen (cx, cy) fixed.
-  // That pixel is at offset (cx - canvas_w/2) from center in screen space,
-  // so delta_re = (cx - canvas_w/2) * (ps_before - ps_after)
-  const dcx =  cx - state.canvas_w / 2;
-  const dcy =  cy - state.canvas_h / 2;
-  const new_re = dd_add([state.center_re_hi, state.center_re_lo],
-    [ dcx * (ps_before - ps_after), 0.0]);
-  const new_im = dd_add([state.center_im_hi, state.center_im_lo],
-    [-dcy * (ps_before - ps_after), 0.0]);
-  state.center_re_hi = new_re[0]; state.center_re_lo = new_re[1];
-  state.center_im_hi = new_im[0]; state.center_im_lo = new_im[1];
-
-  // CSS scale for instant feedback
+  // CSS scale for instant visual feedback
   cssScale *= factor;
   cssOx = cx;
   cssOy = cy;
@@ -215,10 +240,10 @@ canvas.addEventListener('dblclick', (e) => {
 });
 
 document.getElementById('btn-zoom-in').addEventListener('click', () => {
-  applyZoom(2, state.canvas_w / 2, state.canvas_h / 2);
+  applyZoom(2, canvas_w / 2, canvas_h / 2);
 });
 document.getElementById('btn-zoom-out').addEventListener('click', () => {
-  applyZoom(0.5, state.canvas_w / 2, state.canvas_h / 2);
+  applyZoom(0.5, canvas_w / 2, canvas_h / 2);
 });
 
 // ── Overlay ───────────────────────────────────────────────────────────────────
@@ -227,9 +252,8 @@ const elRe   = document.getElementById('info-re');
 const elIm   = document.getElementById('info-im');
 const elZoom = document.getElementById('info-zoom');
 
-function formatCoord(hi, lo) {
-  const digits = Math.max(6, Math.ceil(Math.log10(state.zoom_factor)) + 3);
-  const val = hi + lo;
+function formatCoord(val) {
+  const digits = Math.max(6, Math.ceil(Math.log10(zoom_factor)) + 3);
   if (Math.abs(val) < 1e-4 || Math.abs(val) > 1e6) {
     return val.toExponential(Math.min(digits, 16));
   }
@@ -237,12 +261,19 @@ function formatCoord(hi, lo) {
 }
 
 function updateOverlay() {
-  elRe.textContent   = formatCoord(state.center_re_hi, state.center_re_lo);
-  elIm.textContent   = formatCoord(state.center_im_hi, state.center_im_lo);
-  const exp = Math.log10(state.zoom_factor);
+  // Displayed center = complex at screen center = world-pixel (panX+cw/2, panY+ch/2)
+  const ps = pixelSize();
+  const center_re = world_origin_re[0] + world_origin_re[1]
+    + (panX + canvas_w / 2) * ps;
+  const center_im = world_origin_im[0] + world_origin_im[1]
+    - (panY + canvas_h / 2) * ps;
+
+  elRe.textContent   = formatCoord(center_re);
+  elIm.textContent   = formatCoord(center_im);
+  const exp = Math.log10(zoom_factor);
   elZoom.textContent = exp >= 2
     ? '10^' + exp.toFixed(2)
-    : state.zoom_factor.toFixed(3) + '×';
+    : zoom_factor.toFixed(3) + '×';
 }
 
 updateOverlay();

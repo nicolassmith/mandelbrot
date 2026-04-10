@@ -1,17 +1,19 @@
 // World-space tile renderer.
 //
-// Architecture:
-//  - Tiles live at fixed world-pixel coordinates relative to the tile grid origin.
-//    panX/panY = how far (in pixels) the viewport has moved from the grid origin.
-//    Tile (tx,ty) draws at screen position (tx*TILE - panX, ty*TILE - panY).
-//  - Pan never recomputes tiles — it only changes panX/panY.
-//    The RAF loop repaints the canvas from the cache at the new offset.
-//  - Buffer: MARGIN extra tiles are kept loaded beyond the visible viewport edge.
-//    New tiles are only requested when pan nears the buffer boundary.
-//  - Zoom: epoch++ and full re-queue (caller applies CSS scale for instant feedback).
+// Coordinate system:
+//  - world_origin_re/im: complex coordinate at world-pixel (0, 0).
+//    Set by the caller; changes only on zoom or resize. Pan-independent.
+//  - panX/panY (integer): world-pixel of the viewport top-left corner.
+//    Tile (tx,ty) paints at screen pixel (tx*TILE - panX, ty*TILE - panY).
+//  - Workers receive world_origin and compute:
+//      tile_origin = world_origin + [tx*TILE, ty*TILE] * pixel_size
+//    No panX/panY in the worker — tile complex coords are stable through panning.
+//  - Pan only changes panX/panY and triggers canvas repaint from cache.
+//  - Zoom bumps epoch, clears queue, re-enqueues all tiles.
+//  - Buffer: MARGIN extra tiles are kept loaded beyond each viewport edge.
 
 const TILE = 256;
-const MARGIN = 2;           // extra tiles to keep loaded beyond each viewport edge
+const MARGIN = 2;           // extra tile columns/rows beyond each viewport edge
 const MAX_CACHE = 1024;
 const MAX_WORKERS = Math.min(navigator.hardwareConcurrency || 4, 8);
 const PASSES = [1, 2, 3];
@@ -31,12 +33,12 @@ export class Renderer {
       this._workerBusy.push(false);
     }
 
-    // Tile cache keyed by "tx:ty:pass" (world-grid tile coords, not screen coords)
+    // Tile cache: "tx:ty:pass" → { epoch, offscreen: OffscreenCanvas }
     this._cache = new Map();
     this._cacheOrder = [];
 
     this._queue = [];
-    this._inflight = new Map();       // requestId → { workerIdx, passKey, epoch }
+    this._inflight = new Map();       // id → { workerIdx, passKey, epoch }
     this._inflightKeys = new Set();   // "passKey:epoch" for O(1) dedup
     this._nextId = 0;
     this._pendingPaints = true;
@@ -45,7 +47,7 @@ export class Renderer {
     this._state = null;
     this._lastEnqueuedRange = null;
 
-    // Current pan offset: tile (tx,ty) renders at (tx*TILE - panX, ty*TILE - panY)
+    // Current viewport offset (integer world-pixels)
     this.panX = 0;
     this.panY = 0;
 
@@ -56,8 +58,8 @@ export class Renderer {
 
   // ── Public API ──────────────────────────────────────────────────────────────
 
-  // Called when zoom or canvas size changes (not on plain pan).
-  // Bumps epoch, clears queue, re-enqueues all tiles.
+  // Called on zoom or resize: new epoch, clears queue, re-enqueues all tiles.
+  // state: { world_origin_re_hi/lo, world_origin_im_hi/lo, zoom_factor, max_iter, canvas_w, canvas_h }
   render(state, panX, panY) {
     this._state = { ...state };
     this.panX = panX;
@@ -71,7 +73,8 @@ export class Renderer {
     this._dispatch();
   }
 
-  // Called every RAF frame (pan or tile arrival). Repaints canvas at current pan.
+  // Called every RAF frame. Repaints canvas at current panX/panY.
+  // Also enqueues newly visible tiles if pan moved toward buffer edge.
   flush(panX, panY) {
     if (!this._state) return;
 
@@ -79,7 +82,6 @@ export class Renderer {
     this.panX = panX;
     this.panY = panY;
 
-    // Enqueue newly visible tiles if pan approached the buffer edge
     if (panChanged && this._needsNewTiles(panX, panY)) {
       this._enqueueVisible(this._state, panX, panY);
       this._dispatch();
@@ -120,6 +122,7 @@ export class Renderer {
     this._lastEnqueuedRange = range;
     const { txMin, tyMin, txMax, tyMax } = range;
 
+    // Center tile for priority ordering
     const centerTx = Math.floor((panX + state.canvas_w / 2) / TILE);
     const centerTy = Math.floor((panY + state.canvas_h / 2) / TILE);
 
@@ -157,11 +160,15 @@ export class Renderer {
         type: 'tile', id,
         tx: req.tx, ty: req.ty,
         epoch: this._epoch, pass: req.pass,
-        center_re_hi: s.center_re_hi, center_re_lo: s.center_re_lo,
-        center_im_hi: s.center_im_hi, center_im_lo: s.center_im_lo,
-        zoom_factor: s.zoom_factor, max_iter: s.max_iter,
-        canvas_w: s.canvas_w, canvas_h: s.canvas_h,
-        panX: this.panX, panY: this.panY,
+        // world_origin is the complex at world-pixel (0,0). No panX needed in worker.
+        world_origin_re_hi: s.world_origin_re_hi,
+        world_origin_re_lo: s.world_origin_re_lo,
+        world_origin_im_hi: s.world_origin_im_hi,
+        world_origin_im_lo: s.world_origin_im_lo,
+        zoom_factor: s.zoom_factor,
+        max_iter: s.max_iter,
+        canvas_w: s.canvas_w,
+        canvas_h: s.canvas_h,
       });
     }
   }

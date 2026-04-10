@@ -120,11 +120,10 @@ function iterateDD(cr, ci, max_iter) {
 function computeTile(msg) {
   const {
     tx, ty, epoch, pass,
-    center_re_hi, center_re_lo,
-    center_im_hi, center_im_lo,
+    world_origin_re_hi, world_origin_re_lo,
+    world_origin_im_hi, world_origin_im_lo,
     zoom_factor, max_iter,
     canvas_w, canvas_h,
-    panX, panY,
   } = msg;
 
   const TILE = 256;
@@ -134,22 +133,19 @@ function computeTile(msg) {
   const pixel_size = 4.0 / zoom_factor / canvas_w;
 
   // Tile (tx,ty) top-left is at world-pixel (tx*TILE, ty*TILE).
-  // The center complex point is at world-pixel (panX + canvas_w/2, panY + canvas_h/2).
-  // So: tile_origin_re = center_re + (tx*TILE - panX - canvas_w/2) * pixel_size
-  //     tile_origin_im = center_im - (ty*TILE - panY - canvas_h/2) * pixel_size
-  const dxPx = tx * TILE - panX - canvas_w / 2;
-  const dyPx = ty * TILE - panY - canvas_h / 2;
+  // world_origin is the complex at world-pixel (0,0).
+  // Tile origin complex = world_origin + [tx*TILE, ty*TILE] * pixel_size
+  // No panX/panY — tile coords are pan-independent (world-space).
+  const tile_origin_re_f = world_origin_re_hi + tx * TILE * pixel_size;
+  const tile_origin_im_f = world_origin_im_hi - ty * TILE * pixel_size;
 
-  const tile_origin_re_f = center_re_hi + dxPx * pixel_size;
-  const tile_origin_im_f = center_im_hi - dyPx * pixel_size;
-
-  // double-double tile origin (only materialised when useDD)
+  // Double-double tile origin (only materialised when useDD)
   let tile_origin_re_dd, tile_origin_im_dd;
   if (useDD) {
-    const center_re = [center_re_hi, center_re_lo];
-    const center_im = [center_im_hi, center_im_lo];
-    tile_origin_re_dd = dd_add(center_re, [ dxPx * pixel_size, 0.0]);
-    tile_origin_im_dd = dd_add(center_im, [-dyPx * pixel_size, 0.0]);
+    const world_re = [world_origin_re_hi, world_origin_re_lo];
+    const world_im = [world_origin_im_hi, world_origin_im_lo];
+    tile_origin_re_dd = dd_add(world_re, [ tx * TILE * pixel_size, 0.0]);
+    tile_origin_im_dd = dd_add(world_im, [-ty * TILE * pixel_size, 0.0]);
   }
 
   // pass controls the stride: pass 1 → step 8, pass 2 → step 2, pass 3 → step 1
