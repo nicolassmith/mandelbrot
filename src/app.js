@@ -1,5 +1,13 @@
 // Application state, navigation, and UI wiring.
-// Center is stored as double-double [hi, lo] for deep-zoom correctness.
+//
+// Smoothness design:
+//  - Event handlers update state and set visualDx/Dy/Scale for CSS transform feedback.
+//    They NEVER call renderer.render() directly.
+//  - A single RAF loop owns all rendering. It resets the CSS transform, calls
+//    renderer.render() (on state change) or renderer.flushPendingTiles() (on tile arrival),
+//    and updates the DOM overlay — all synchronized to the display refresh cycle.
+//  - CSS transform on the canvas gives instant, zero-cost visual feedback before the
+//    RAF fires, so pan and zoom feel immediate even if computation is ongoing.
 
 import { Renderer } from './renderer.js';
 import { dd_add } from './precision.js';
@@ -7,11 +15,11 @@ import { dd_add } from './precision.js';
 // ── State ─────────────────────────────────────────────────────────────────────
 
 const state = {
-  center_re_hi: -0.5,   // double-double center real
+  center_re_hi: -0.5,
   center_re_lo:  0.0,
-  center_im_hi:  0.0,   // double-double center imaginary
+  center_im_hi:  0.0,
   center_im_lo:  0.0,
-  zoom_factor:   1.0,   // 1 = full set visible (~4 units wide)
+  zoom_factor:   1.0,
   max_iter:      100,
   canvas_w:      1,
   canvas_h:      1,
@@ -30,10 +38,56 @@ function maxIter() {
 const canvas = document.getElementById('canvas');
 const renderer = new Renderer(canvas);
 
-function scheduleRender() {
-  state.max_iter = maxIter();
-  renderer.render({ ...state });
+// ── Visual offset (CSS transform — compositor thread, zero JS paint cost) ─────
+
+let visualDx    = 0;  // accumulated pan offset since last RAF
+let visualDy    = 0;
+let visualScale = 1;  // accumulated zoom scale since last RAF
+let visualOx    = 0;  // zoom origin x
+let visualOy    = 0;  // zoom origin y
+
+function applyVisualTransform() {
+  // Combine pan and scale into a single CSS transform.
+  // Order: translate first (shifts origin), then scale around (visualOx, visualOy).
+  if (visualDx === 0 && visualDy === 0 && visualScale === 1) {
+    canvas.style.transform = '';
+    canvas.style.transformOrigin = '';
+    return;
+  }
+  canvas.style.transformOrigin = `${visualOx}px ${visualOy}px`;
+  canvas.style.transform =
+    `translate(${visualDx}px, ${visualDy}px) scale(${visualScale})`;
 }
+
+// ── RAF render loop ───────────────────────────────────────────────────────────
+
+let stateDirty = true; // start dirty so first frame renders
+
+function markDirty() { stateDirty = true; }
+
+function rafLoop() {
+  const needsRender = stateDirty || renderer.hasPendingTiles();
+
+  if (needsRender) {
+    // Reset CSS visual offset — the canvas will be redrawn at correct position.
+    visualDx = 0; visualDy = 0; visualScale = 1;
+    canvas.style.transform = '';
+    canvas.style.transformOrigin = '';
+
+    if (stateDirty) {
+      stateDirty = false;
+      state.max_iter = maxIter();
+      renderer.render({ ...state });
+      updateOverlay();
+    } else {
+      renderer.flushPendingTiles();
+    }
+  }
+
+  requestAnimationFrame(rafLoop);
+}
+
+requestAnimationFrame(rafLoop);
 
 // ── Resize ────────────────────────────────────────────────────────────────────
 
@@ -42,7 +96,7 @@ function onResize() {
   canvas.height = window.innerHeight;
   state.canvas_w = canvas.width;
   state.canvas_h = canvas.height;
-  scheduleRender();
+  markDirty();
 }
 
 window.addEventListener('resize', onResize);
@@ -50,7 +104,7 @@ onResize();
 
 // ── Pan ───────────────────────────────────────────────────────────────────────
 
-let pointers = new Map(); // pointerId → {x, y}
+let pointers = new Map();      // pointerId → {x, y}
 let lastPinchDist = null;
 
 canvas.addEventListener('pointerdown', (e) => {
@@ -70,79 +124,92 @@ canvas.addEventListener('pointermove', (e) => {
     // Pinch-to-zoom
     const pts = [...pointers.values()];
     const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-    if (lastPinchDist !== null) {
+    if (lastPinchDist !== null && dist > 0) {
       const ratio = dist / lastPinchDist;
       applyZoom(ratio, state.canvas_w / 2, state.canvas_h / 2);
     }
     lastPinchDist = dist;
+
   } else if (pointers.size === 1) {
-    // Pan: subtract dx/dy in complex-plane units from center.
-    // Canvas +x → complex +re, canvas +y → complex -im.
     lastPinchDist = null;
+
+    // 1. Immediate CSS visual feedback (compositor thread — zero cost).
+    visualDx += dx;
+    visualDy += dy;
+    visualOx = state.canvas_w / 2;
+    visualOy = state.canvas_h / 2;
+    applyVisualTransform();
+
+    // 2. Update complex state (picked up by RAF).
     const ps = pixelSize();
     const new_re = dd_add([state.center_re_hi, state.center_re_lo], [(-dx) * ps, 0.0]);
     const new_im = dd_add([state.center_im_hi, state.center_im_lo], [  dy  * ps, 0.0]);
     state.center_re_hi = new_re[0]; state.center_re_lo = new_re[1];
     state.center_im_hi = new_im[0]; state.center_im_lo = new_im[1];
 
-    scheduleRender();
-    updateOverlay();
+    markDirty();
   }
 });
 
-canvas.addEventListener('pointerup',     (e) => { pointers.delete(e.pointerId); if (pointers.size < 2) lastPinchDist = null; });
-canvas.addEventListener('pointercancel', (e) => { pointers.delete(e.pointerId); });
+canvas.addEventListener('pointerup',     (e) => {
+  pointers.delete(e.pointerId);
+  if (pointers.size < 2) lastPinchDist = null;
+});
+canvas.addEventListener('pointercancel', (e) => {
+  pointers.delete(e.pointerId);
+});
 
-// ── Zoom (wheel + buttons + double-click) ─────────────────────────────────────
+// ── Zoom ──────────────────────────────────────────────────────────────────────
 
 function applyZoom(factor, cx, cy) {
-  // Re-centre so the point under the cursor stays fixed.
   const ps_before = pixelSize();
-  state.zoom_factor *= factor;
-  state.zoom_factor = Math.max(state.zoom_factor, 0.5);
+  state.zoom_factor = Math.max(state.zoom_factor * factor, 0.5);
   const ps_after = pixelSize();
 
-  // Shift centre so pixel (cx, cy) maps to the same complex point.
+  // Shift center so the complex point under (cx, cy) stays fixed.
   const dcx = cx - state.canvas_w / 2;
   const dcy = cy - state.canvas_h / 2;
-  // The complex coordinate under cursor was: center + (dcx * ps_before, -dcy * ps_before)
-  // After zoom it maps to: center + (dcx * ps_after, -dcy * ps_after)
-  // Adjust center to compensate:
   const delta_re = dcx * (ps_before - ps_after);
-  const delta_im = dcy * (ps_before - ps_after); // note: im axis inverted
-  const new_re = dd_add([state.center_re_hi, state.center_re_lo], [delta_re, 0.0]);
+  const delta_im = dcy * (ps_before - ps_after);
+  const new_re = dd_add([state.center_re_hi, state.center_re_lo], [delta_re,  0.0]);
   const new_im = dd_add([state.center_im_hi, state.center_im_lo], [-delta_im, 0.0]);
   state.center_re_hi = new_re[0]; state.center_re_lo = new_re[1];
   state.center_im_hi = new_im[0]; state.center_im_lo = new_im[1];
 
-  scheduleRender();
-  updateOverlay();
+  // Immediate CSS visual feedback.
+  visualScale *= factor;
+  visualOx = cx;
+  visualOy = cy;
+  applyVisualTransform();
+
+  markDirty();
 }
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
-  const factor = Math.pow(1.003, -e.deltaY);
-  applyZoom(factor, e.clientX, e.clientY);
+  applyZoom(Math.pow(1.003, -e.deltaY), e.clientX, e.clientY);
 }, { passive: false });
 
 canvas.addEventListener('dblclick', (e) => {
   applyZoom(4, e.clientX, e.clientY);
 });
 
-document.getElementById('btn-zoom-in').addEventListener('click',  () => applyZoom(2, state.canvas_w / 2, state.canvas_h / 2));
-document.getElementById('btn-zoom-out').addEventListener('click', () => applyZoom(0.5, state.canvas_w / 2, state.canvas_h / 2));
+document.getElementById('btn-zoom-in').addEventListener('click', () => {
+  applyZoom(2, state.canvas_w / 2, state.canvas_h / 2);
+});
+document.getElementById('btn-zoom-out').addEventListener('click', () => {
+  applyZoom(0.5, state.canvas_w / 2, state.canvas_h / 2);
+});
 
-// ── Overlay ───────────────────────────────────────────────────────────────────
+// ── Overlay — updated only in RAF loop, not on every input event ──────────────
 
 const elRe   = document.getElementById('info-re');
 const elIm   = document.getElementById('info-im');
 const elZoom = document.getElementById('info-zoom');
 
 function formatCoord(hi, lo) {
-  // Show enough significant figures based on zoom level.
   const digits = Math.max(6, Math.ceil(Math.log10(state.zoom_factor)) + 3);
   const val = hi + lo;
-  // Use exponential notation when the absolute value is very small or very large.
   if (Math.abs(val) < 1e-4 || Math.abs(val) > 1e6) {
     return val.toExponential(Math.min(digits, 16));
   }

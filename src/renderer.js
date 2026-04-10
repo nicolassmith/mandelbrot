@@ -1,6 +1,10 @@
 // Tile manager, worker pool, and canvas compositor.
-// Tiles are cached without epoch so stale tiles remain visible as placeholders
-// during navigation (no black flash), replaced as new tiles arrive.
+//
+// Smoothness design:
+//  - Tiles are cached as OffscreenCanvas so subsequent drawImage calls are GPU-composited.
+//  - Worker messages queue into _pendingPaints; painting is flushed by the app's RAF loop.
+//  - Full canvas repaint (_paintCanvas) only happens on epoch change (view change), not every frame.
+//  - Inflight lookup uses a Set for O(1) instead of O(n) linear scan.
 
 const TILE = 256;
 const MAX_CACHE = 512;
@@ -22,24 +26,27 @@ export class Renderer {
       this._workerBusy.push(false);
     }
 
-    // Tile cache keyed WITHOUT epoch: "tx:ty:pass" → { epoch, imageData }
-    // Stale tiles remain visible as placeholders until fresher ones arrive.
+    // Tile cache: passKey → { epoch, offscreen: OffscreenCanvas }
+    // Keyed WITHOUT epoch so stale tiles stay visible as placeholders during navigation.
     this._cache = new Map();
-    this._cacheOrder = []; // insertion-order keys for LRU eviction
+    this._cacheOrder = []; // LRU insertion order
 
-    // Pending queue of request descriptors
+    // Pending queue of tile request descriptors
     this._queue = [];
 
-    // Inflight: requestId → { workerIdx, passKey, epoch }
-    this._inflight = new Map();
+    // Inflight tracking
+    this._inflight = new Map();       // requestId → { workerIdx, passKey, epoch }
+    this._inflightKeys = new Set();   // O(1) lookup: "passKey:epoch"
     this._nextId = 0;
 
-    // Current view epoch — bumped on every view change
+    // Tiles whose OffscreenCanvas arrived since last RAF flush
+    this._pendingPaints = new Set();  // Set<passKey>
+
     this._epoch = 0;
     this._lastState = null;
   }
 
-  // Called by app.js whenever view state may have changed.
+  // Called from the RAF loop whenever state has changed.
   render(state) {
     const changed = !this._lastState ||
       this._lastState.center_re_hi !== state.center_re_hi ||
@@ -52,18 +59,28 @@ export class Renderer {
 
     if (changed) {
       this._epoch++;
-      this._queue = []; // drop pending requests from old view
+      this._queue = [];
       this._lastState = { ...state };
       this._enqueueVisible(state);
+      this._paintCanvas(state);       // full repaint only on view change
     }
 
-    this._paintCanvas(state);
     this._dispatch();
+  }
+
+  // Called from the RAF loop when state hasn't changed but tiles arrived.
+  flushPendingTiles() {
+    if (this._pendingPaints.size === 0) return;
+    for (const pk of this._pendingPaints) this._paintBestTile(pk);
+    this._pendingPaints.clear();
+  }
+
+  hasPendingTiles() {
+    return this._pendingPaints.size > 0;
   }
 
   // ── Private ────────────────────────────────────────────────────────────────
 
-  // Cache key does NOT include epoch — stale tiles remain as placeholders.
   _passKey(tx, ty, pass) {
     return `${tx}:${ty}:${pass}`;
   }
@@ -87,16 +104,12 @@ export class Renderer {
         for (const pass of PASSES) {
           const pk = this._passKey(tx, ty, pass);
 
-          // Skip if we already have a fresh tile for this pass
+          // Already have a fresh tile for this pass?
           const cached = this._cache.get(pk);
           if (cached && cached.epoch === this._epoch) continue;
 
-          // Skip if already inflight for current epoch
-          let inflight = false;
-          for (const req of this._inflight.values()) {
-            if (req.passKey === pk && req.epoch === this._epoch) { inflight = true; break; }
-          }
-          if (inflight) continue;
+          // Already inflight for this epoch? — O(1) Set lookup
+          if (this._inflightKeys.has(pk + ':' + this._epoch)) continue;
 
           const dist = Math.abs(tx - centerTx) + Math.abs(ty - centerTy);
           toEnqueue.push({ tx, ty, pass, passKey: pk, dist, state: { ...state } });
@@ -104,7 +117,7 @@ export class Renderer {
       }
     }
 
-    // Pass 1 tiles first (instant rough preview across entire view), then by distance
+    // Pass 1 across the whole view first (instant rough preview), then refine by distance
     toEnqueue.sort((a, b) => a.pass - b.pass || a.dist - b.dist);
     this._queue.push(...toEnqueue);
   }
@@ -118,6 +131,7 @@ export class Renderer {
       this._workerBusy[i] = true;
       const id = this._nextId++;
       this._inflight.set(id, { workerIdx: i, passKey: req.passKey, epoch: this._epoch });
+      this._inflightKeys.add(req.passKey + ':' + this._epoch);
 
       const s = req.state;
       this._workers[i].postMessage({
@@ -144,20 +158,21 @@ export class Renderer {
 
     const req = this._inflight.get(msg.id);
     this._inflight.delete(msg.id);
+    if (req) this._inflightKeys.delete(req.passKey + ':' + req.epoch);
 
     if (!req) { this._dispatch(); return; }
 
-    // Accept the result if it is for a view at least as recent as what we have cached.
-    // This prevents an old slow request from overwriting a fresher tile.
+    // Accept if at least as fresh as what's cached (prevents old slow requests overwriting newer tiles).
     const existing = this._cache.get(req.passKey);
     if (!existing || msg.epoch >= existing.epoch) {
+      // Convert to OffscreenCanvas once — subsequent drawImage calls are GPU-composited.
       const imageData = new ImageData(msg.pixels, TILE, TILE);
-      this._cacheSet(req.passKey, { epoch: msg.epoch, imageData });
+      const offscreen = new OffscreenCanvas(TILE, TILE);
+      offscreen.getContext('2d').putImageData(imageData, 0, 0);
+      this._cacheSet(req.passKey, { epoch: msg.epoch, offscreen });
 
-      // Paint this tile immediately if it belongs to the current view
-      if (msg.epoch === this._epoch && this._lastState) {
-        this._paintBestTile(req.passKey, this._lastState);
-      }
+      // Queue for RAF-synchronized paint, not immediate.
+      this._pendingPaints.add(req.passKey);
     }
 
     this._dispatch();
@@ -179,39 +194,29 @@ export class Renderer {
     const cols = Math.ceil(canvas_w / TILE) + 2;
     const rows = Math.ceil(canvas_h / TILE) + 2;
 
-    // Clear only once per full repaint (called on resize/epoch change).
-    // During tile-by-tile updates we use _paintBestTile instead.
     this.ctx.fillStyle = '#111';
     this.ctx.fillRect(0, 0, canvas_w, canvas_h);
 
     for (let dy = 0; dy < rows; dy++) {
       for (let dx = 0; dx < cols; dx++) {
-        const tx = -1 + dx;
-        const ty = -1 + dy;
-        this._paintBestTile(this._passKey(tx, ty, 1), state);
+        this._paintBestTile(this._passKey(-1 + dx, -1 + dy, 1));
       }
     }
+    // Clear any pending paints that are now subsumed by the full repaint.
+    this._pendingPaints.clear();
   }
 
-  // Paint the best available pass for the tile identified by any of its passKeys.
-  _paintBestTile(anyPassKey, state) {
+  _paintBestTile(anyPassKey) {
     const parts = anyPassKey.split(':');
     const tx = parseInt(parts[0], 10);
     const ty = parseInt(parts[1], 10);
 
-    // Try passes from best to worst
     for (const pass of [3, 2, 1]) {
-      const pk = this._passKey(tx, ty, pass);
-      const cached = this._cache.get(pk);
-      if (cached) {
-        this._blitTile(tx, ty, cached.imageData);
+      const entry = this._cache.get(this._passKey(tx, ty, pass));
+      if (entry) {
+        this.ctx.drawImage(entry.offscreen, tx * TILE, ty * TILE);
         return;
       }
     }
-    // No tile available — leave the background colour showing.
-  }
-
-  _blitTile(tx, ty, imageData) {
-    this.ctx.putImageData(imageData, tx * TILE, ty * TILE);
   }
 }

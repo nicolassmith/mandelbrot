@@ -17,6 +17,7 @@
       display: block;
       cursor: crosshair;
       touch-action: none;
+      will-change: transform; /* promote to GPU compositor layer for free CSS transforms */
     }
 
     /* Overlay panel ─────────────────────────────────────────────────────── */
