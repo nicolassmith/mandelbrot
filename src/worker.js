@@ -124,6 +124,7 @@ function computeTile(msg) {
     center_im_hi, center_im_lo,
     zoom_factor, max_iter,
     canvas_w, canvas_h,
+    panX, panY,
   } = msg;
 
   const TILE = 256;
@@ -132,21 +133,23 @@ function computeTile(msg) {
   // pixel size in complex-plane units
   const pixel_size = 4.0 / zoom_factor / canvas_w;
 
-  // top-left corner of this tile in complex plane (using dd only when needed)
-  const tile_origin_re_f =
-    center_re_hi + (tx * TILE - canvas_w / 2) * pixel_size;
-  const tile_origin_im_f =
-    center_im_hi - (ty * TILE - canvas_h / 2) * pixel_size;
+  // Tile (tx,ty) top-left is at world-pixel (tx*TILE, ty*TILE).
+  // The center complex point is at world-pixel (panX + canvas_w/2, panY + canvas_h/2).
+  // So: tile_origin_re = center_re + (tx*TILE - panX - canvas_w/2) * pixel_size
+  //     tile_origin_im = center_im - (ty*TILE - panY - canvas_h/2) * pixel_size
+  const dxPx = tx * TILE - panX - canvas_w / 2;
+  const dyPx = ty * TILE - panY - canvas_h / 2;
+
+  const tile_origin_re_f = center_re_hi + dxPx * pixel_size;
+  const tile_origin_im_f = center_im_hi - dyPx * pixel_size;
 
   // double-double tile origin (only materialised when useDD)
   let tile_origin_re_dd, tile_origin_im_dd;
   if (useDD) {
     const center_re = [center_re_hi, center_re_lo];
     const center_im = [center_im_hi, center_im_lo];
-    tile_origin_re_dd = dd_add(center_re,
-      [( tx * TILE - canvas_w / 2) * pixel_size, 0.0]);
-    tile_origin_im_dd = dd_add(center_im,
-      [-(ty * TILE - canvas_h / 2) * pixel_size, 0.0]);
+    tile_origin_re_dd = dd_add(center_re, [ dxPx * pixel_size, 0.0]);
+    tile_origin_im_dd = dd_add(center_im, [-dyPx * pixel_size, 0.0]);
   }
 
   // pass controls the stride: pass 1 → step 8, pass 2 → step 2, pass 3 → step 1

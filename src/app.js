@@ -1,13 +1,12 @@
 // Application state, navigation, and UI wiring.
 //
-// Smoothness design:
-//  - Event handlers update state and set visualDx/Dy/Scale for CSS transform feedback.
-//    They NEVER call renderer.render() directly.
-//  - A single RAF loop owns all rendering. It resets the CSS transform, calls
-//    renderer.render() (on state change) or renderer.flushPendingTiles() (on tile arrival),
-//    and updates the DOM overlay — all synchronized to the display refresh cycle.
-//  - CSS transform on the canvas gives instant, zero-cost visual feedback before the
-//    RAF fires, so pan and zoom feel immediate even if computation is ongoing.
+// Architecture:
+//  - "panX/panY" track the world-pixel offset of the viewport from the tile grid.
+//    Tile (tx,ty) appears on screen at (tx*TILE - panX, ty*TILE - panY).
+//  - Pan updates panX/panY and applies a CSS translate for zero-cost instant feedback.
+//    The RAF loop repaints the canvas at the new offset (no recomputation).
+//  - renderer.render() is only called on zoom or resize (new epoch, new tile requests).
+//  - Zoom applies CSS scale first (instant feedback), then calls render() for new tiles.
 
 import { Renderer } from './renderer.js';
 import { dd_add } from './precision.js';
@@ -25,6 +24,10 @@ const state = {
   canvas_h:      1,
 };
 
+// World-pixel pan offset: tile (tx,ty) renders at (tx*TILE - panX, ty*TILE - panY).
+let panX = 0;
+let panY = 0;
+
 function pixelSize() {
   return 4.0 / state.zoom_factor / state.canvas_w;
 }
@@ -38,57 +41,51 @@ function maxIter() {
 const canvas = document.getElementById('canvas');
 const renderer = new Renderer(canvas);
 
-// ── Visual offset (CSS transform — compositor thread, zero JS paint cost) ─────
+// ── CSS transform for instant feedback ───────────────────────────────────────
 
-let visualDx    = 0;  // accumulated pan offset since last RAF
-let visualDy    = 0;
-let visualScale = 1;  // accumulated zoom scale since last RAF
-let visualOx    = 0;  // zoom origin x
-let visualOy    = 0;  // zoom origin y
+let cssDx = 0;
+let cssDy = 0;
+let cssScale = 1;
+let cssOx = 0;
+let cssOy = 0;
 
-function applyVisualTransform() {
-  // Combine pan and scale into a single CSS transform.
-  // Order: translate first (shifts origin), then scale around (visualOx, visualOy).
-  if (visualDx === 0 && visualDy === 0 && visualScale === 1) {
+function applyCSS() {
+  if (cssDx === 0 && cssDy === 0 && cssScale === 1) {
     canvas.style.transform = '';
     canvas.style.transformOrigin = '';
     return;
   }
-  canvas.style.transformOrigin = `${visualOx}px ${visualOy}px`;
-  canvas.style.transform =
-    `translate(${visualDx}px, ${visualDy}px) scale(${visualScale})`;
+  canvas.style.transformOrigin = `${cssOx}px ${cssOy}px`;
+  canvas.style.transform = `translate(${cssDx}px, ${cssDy}px) scale(${cssScale})`;
 }
 
-// ── RAF render loop ───────────────────────────────────────────────────────────
+// ── RAF loop ──────────────────────────────────────────────────────────────────
 
-let stateDirty = true; // start dirty so first frame renders
-
-function markDirty() { stateDirty = true; }
+let panDirty  = false;
+let zoomDirty = false;
 
 function rafLoop() {
-  const needsRender = stateDirty || renderer.hasPendingTiles();
+  if (zoomDirty) {
+    zoomDirty = false;
+    panDirty  = false;
+    state.max_iter = maxIter();
 
-  if (needsRender) {
-    if (stateDirty) {
-      stateDirty = false;
-      state.max_iter = maxIter();
+    cssDx = 0; cssDy = 0; cssScale = 1;
+    canvas.style.transform = '';
+    canvas.style.transformOrigin = '';
 
-      // 1. Bake the CSS visual offset into actual canvas pixels so the canvas
-      //    always shows something while new tiles compute. This is equivalent
-      //    to what the CSS transform was already showing the user.
-      renderer.bakeTransform(visualDx, visualDy, visualScale, visualOx, visualOy);
+    renderer.render({ ...state }, panX, panY);
+    updateOverlay();
 
-      // 2. Reset CSS transform — canvas is now drawn at correct coords.
-      visualDx = 0; visualDy = 0; visualScale = 1;
-      canvas.style.transform = '';
-      canvas.style.transformOrigin = '';
+  } else if (panDirty || renderer.hasPendingPaints()) {
+    panDirty = false;
 
-      // 3. Queue new tiles; they stream on top of the baked framebuffer.
-      renderer.render({ ...state });
-      updateOverlay();
-    } else {
-      renderer.flushPendingTiles();
-    }
+    cssDx = 0; cssDy = 0;
+    canvas.style.transform = '';
+    canvas.style.transformOrigin = '';
+
+    renderer.flush(panX, panY);
+    updateOverlay();
   }
 
   requestAnimationFrame(rafLoop);
@@ -99,11 +96,27 @@ requestAnimationFrame(rafLoop);
 // ── Resize ────────────────────────────────────────────────────────────────────
 
 function onResize() {
-  canvas.width  = window.innerWidth;
-  canvas.height = window.innerHeight;
-  state.canvas_w = canvas.width;
-  state.canvas_h = canvas.height;
-  markDirty();
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+
+  if (state.canvas_w > 1) {
+    // Keep complex center fixed: adjust pan so center screen pixel stays at same world-pixel.
+    // panX_new + w_new/2 = panX_old + w_old/2  →  panX_new = panX_old - (w_new - w_old)/2
+    panX -= (w - state.canvas_w) / 2;
+    panY -= (h - state.canvas_h) / 2;
+  } else {
+    // First call: place viewport so screen center = world-pixel (0,0).
+    // With panX = -w/2: tile (tx,ty) screen x = tx*TILE - panX = tx*TILE + w/2.
+    // Tile 0 starts at screen center; tiles tile toward both edges symmetrically.
+    panX = -w / 2;
+    panY = -h / 2;
+  }
+
+  canvas.width  = w;
+  canvas.height = h;
+  state.canvas_w = w;
+  state.canvas_h = h;
+  zoomDirty = true;
 }
 
 window.addEventListener('resize', onResize);
@@ -111,7 +124,7 @@ onResize();
 
 // ── Pan ───────────────────────────────────────────────────────────────────────
 
-let pointers = new Map();      // pointerId → {x, y}
+let pointers = new Map();
 let lastPinchDist = null;
 
 canvas.addEventListener('pointerdown', (e) => {
@@ -128,33 +141,28 @@ canvas.addEventListener('pointermove', (e) => {
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
   if (pointers.size === 2) {
-    // Pinch-to-zoom
     const pts = [...pointers.values()];
     const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
     if (lastPinchDist !== null && dist > 0) {
-      const ratio = dist / lastPinchDist;
-      applyZoom(ratio, state.canvas_w / 2, state.canvas_h / 2);
+      applyZoom(dist / lastPinchDist, state.canvas_w / 2, state.canvas_h / 2);
     }
     lastPinchDist = dist;
 
   } else if (pointers.size === 1) {
     lastPinchDist = null;
 
-    // 1. Immediate CSS visual feedback (compositor thread — zero cost).
-    visualDx += dx;
-    visualDy += dy;
-    visualOx = state.canvas_w / 2;
-    visualOy = state.canvas_h / 2;
-    applyVisualTransform();
+    // Pan: shift world-pixel offset (dragging right = moving viewport left = panX decreases)
+    panX -= dx;
+    panY -= dy;
 
-    // 2. Update complex state (picked up by RAF).
-    const ps = pixelSize();
-    const new_re = dd_add([state.center_re_hi, state.center_re_lo], [(-dx) * ps, 0.0]);
-    const new_im = dd_add([state.center_im_hi, state.center_im_lo], [  dy  * ps, 0.0]);
-    state.center_re_hi = new_re[0]; state.center_re_lo = new_re[1];
-    state.center_im_hi = new_im[0]; state.center_im_lo = new_im[1];
+    // Immediate CSS feedback
+    cssDx += dx;
+    cssDy += dy;
+    cssOx = state.canvas_w / 2;
+    cssOy = state.canvas_h / 2;
+    applyCSS();
 
-    markDirty();
+    panDirty = true;
   }
 });
 
@@ -169,27 +177,32 @@ canvas.addEventListener('pointercancel', (e) => {
 // ── Zoom ──────────────────────────────────────────────────────────────────────
 
 function applyZoom(factor, cx, cy) {
+  // Pixel size before and after
   const ps_before = pixelSize();
+
   state.zoom_factor = Math.max(state.zoom_factor * factor, 0.5);
+
   const ps_after = pixelSize();
 
-  // Shift center so the complex point under (cx, cy) stays fixed.
-  const dcx = cx - state.canvas_w / 2;
-  const dcy = cy - state.canvas_h / 2;
-  const delta_re = dcx * (ps_before - ps_after);
-  const delta_im = dcy * (ps_before - ps_after);
-  const new_re = dd_add([state.center_re_hi, state.center_re_lo], [delta_re,  0.0]);
-  const new_im = dd_add([state.center_im_hi, state.center_im_lo], [-delta_im, 0.0]);
+  // Keep the complex point under screen (cx, cy) fixed.
+  // That pixel is at offset (cx - canvas_w/2) from center in screen space,
+  // so delta_re = (cx - canvas_w/2) * (ps_before - ps_after)
+  const dcx =  cx - state.canvas_w / 2;
+  const dcy =  cy - state.canvas_h / 2;
+  const new_re = dd_add([state.center_re_hi, state.center_re_lo],
+    [ dcx * (ps_before - ps_after), 0.0]);
+  const new_im = dd_add([state.center_im_hi, state.center_im_lo],
+    [-dcy * (ps_before - ps_after), 0.0]);
   state.center_re_hi = new_re[0]; state.center_re_lo = new_re[1];
   state.center_im_hi = new_im[0]; state.center_im_lo = new_im[1];
 
-  // Immediate CSS visual feedback.
-  visualScale *= factor;
-  visualOx = cx;
-  visualOy = cy;
-  applyVisualTransform();
+  // CSS scale for instant feedback
+  cssScale *= factor;
+  cssOx = cx;
+  cssOy = cy;
+  applyCSS();
 
-  markDirty();
+  zoomDirty = true;
 }
 
 canvas.addEventListener('wheel', (e) => {
@@ -208,7 +221,7 @@ document.getElementById('btn-zoom-out').addEventListener('click', () => {
   applyZoom(0.5, state.canvas_w / 2, state.canvas_h / 2);
 });
 
-// ── Overlay — updated only in RAF loop, not on every input event ──────────────
+// ── Overlay ───────────────────────────────────────────────────────────────────
 
 const elRe   = document.getElementById('info-re');
 const elIm   = document.getElementById('info-im');
