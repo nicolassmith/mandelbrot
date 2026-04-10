@@ -69,14 +69,21 @@ function rafLoop() {
   const needsRender = stateDirty || renderer.hasPendingTiles();
 
   if (needsRender) {
-    // Reset CSS visual offset — the canvas will be redrawn at correct position.
-    visualDx = 0; visualDy = 0; visualScale = 1;
-    canvas.style.transform = '';
-    canvas.style.transformOrigin = '';
-
     if (stateDirty) {
       stateDirty = false;
       state.max_iter = maxIter();
+
+      // 1. Bake the CSS visual offset into actual canvas pixels so the canvas
+      //    always shows something while new tiles compute. This is equivalent
+      //    to what the CSS transform was already showing the user.
+      renderer.bakeTransform(visualDx, visualDy, visualScale, visualOx, visualOy);
+
+      // 2. Reset CSS transform — canvas is now drawn at correct coords.
+      visualDx = 0; visualDy = 0; visualScale = 1;
+      canvas.style.transform = '';
+      canvas.style.transformOrigin = '';
+
+      // 3. Queue new tiles; they stream on top of the baked framebuffer.
       renderer.render({ ...state });
       updateOverlay();
     } else {
