@@ -80,6 +80,14 @@
       background: rgba(255,255,255,0.1);
     }
 
+    /* Zoom group: level display + buttons, never broken across lines ─────── */
+    .zoom-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
     /* Zoom buttons ──────────────────────────────────────────────────────── */
     .zoom-btn {
       width: 32px;
@@ -122,17 +130,15 @@
 
   <div class="divider"></div>
 
-  <!-- Zoom level -->
-  <div class="info-group">
-    <span class="info-label">Zoom</span>
-    <span class="info-value" id="info-zoom">1.000×</span>
+  <!-- Zoom level + buttons: kept as one unit so they never wrap apart -->
+  <div class="zoom-group">
+    <div class="info-group">
+      <span class="info-label">Zoom</span>
+      <span class="info-value" id="info-zoom">1.000×</span>
+    </div>
+    <button id="btn-zoom-in"  class="zoom-btn" title="Zoom in (×2)">+</button>
+    <button id="btn-zoom-out" class="zoom-btn" title="Zoom out (÷2)">−</button>
   </div>
-
-  <div class="divider"></div>
-
-  <!-- Zoom buttons -->
-  <button id="btn-zoom-in"  class="zoom-btn" title="Zoom in (×2)">+</button>
-  <button id="btn-zoom-out" class="zoom-btn" title="Zoom out (÷2)">−</button>
 </div>
 
 <script type="module" src="./src/app.js"></script>
