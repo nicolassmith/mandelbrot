@@ -84,9 +84,15 @@ function makeRenderState() {
 
 function rafLoop() {
   if (zoomDirty) {
-    zoomDirty    = false;
-    previewDirty = false;
-    panDirty     = false;
+    zoomDirty       = false;
+    previewDirty    = false;
+    panDirty        = false;
+    // Keep renderEpochZoom in sync regardless of how zoomDirty was set
+    // (loadFromURL, onResize, commitZoom, zoomAt all set zoomDirty but only
+    // commitZoom/zoomAt update renderEpochZoom — the RAF is the safe place to
+    // always sync it before a pinch preview can compute displayScale).
+    renderEpochZoom = zoom_factor;
+    displayScale    = 1;
     cssDx = 0; cssDy = 0; applyCSS();
     renderer.render(makeRenderState(), panX, panY);
     updateOverlay();
