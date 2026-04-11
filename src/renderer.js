@@ -55,6 +55,11 @@ export class Renderer {
     this.panX = 0;
     this.panY = 0;
 
+    // Canvas-transform preview state (wheel zoom)
+    this._displayScale = 1;
+    this._displayOx    = 0;
+    this._displayOy    = 0;
+
     this.ctx.fillStyle = '#111';
     this.ctx.fillRect(0, 0, canvas.width, canvas.height);
   }
@@ -67,6 +72,9 @@ export class Renderer {
     this._state = { ...state };
     this.panX = panX;
     this.panY = panY;
+    this._displayScale = 1;
+    this._displayOx    = 0;
+    this._displayOy    = 0;
 
     this._epoch++;
     this._queue = [];
@@ -75,6 +83,18 @@ export class Renderer {
     this._enqueueVisible(state, panX, panY);
     this._repaintCanvas();
     this._dispatch();
+  }
+
+  // Called during a wheel scroll burst: scales cached tiles around (ox, oy)
+  // without starting a new epoch or touching the tile queue.
+  previewWithTransform(panX, panY, scale, ox, oy) {
+    if (!this._state) return;
+    this.panX = panX;
+    this.panY = panY;
+    this._displayScale = scale;
+    this._displayOx    = ox;
+    this._displayOy    = oy;
+    this._repaintCanvas();
   }
 
   // Called every RAF frame. Paints newly arrived tiles on top of existing content.
@@ -96,10 +116,15 @@ export class Renderer {
       this._pendingPaints.clear();
     } else if (this._pendingPaints.size > 0) {
       // Paint newly arrived tiles ON TOP of existing canvas content.
+      const s  = this._displayScale;
+      const ox = this._displayOx;
+      const oy = this._displayOy;
+      if (s !== 1) this.ctx.setTransform(s, 0, 0, s, ox * (1 - s), oy * (1 - s));
       for (const pk of this._pendingPaints) {
         const parts = pk.split(':');
         this._paintBestTile(parseInt(parts[0], 10), parseInt(parts[1], 10));
       }
+      if (s !== 1) this.ctx.setTransform(1, 0, 0, 1, 0, 0);
       this._pendingPaints.clear();
     }
   }
@@ -224,9 +249,18 @@ export class Renderer {
   _repaintCanvas() {
     const { canvas_w, canvas_h } = this._state;
     const { panX, panY } = this;
+    const s  = this._displayScale;
+    const ox = this._displayOx;
+    const oy = this._displayOy;
 
+    // Reset transform BEFORE clearing — critical to prevent snap-back.
+    this.ctx.setTransform(1, 0, 0, 1, 0, 0);
     this.ctx.fillStyle = '#111';
     this.ctx.fillRect(0, 0, canvas_w, canvas_h);
+
+    if (s !== 1) {
+      this.ctx.setTransform(s, 0, 0, s, ox * (1 - s), oy * (1 - s));
+    }
 
     const txMin = Math.floor(panX / TILE) - 1;
     const tyMin = Math.floor(panY / TILE) - 1;
@@ -237,6 +271,10 @@ export class Renderer {
       for (let tx = txMin; tx <= txMax; tx++) {
         this._paintBestTile(tx, ty);
       }
+    }
+
+    if (s !== 1) {
+      this.ctx.setTransform(1, 0, 0, 1, 0, 0);
     }
   }
 

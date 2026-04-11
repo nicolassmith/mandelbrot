@@ -27,6 +27,12 @@ let max_iter = 100;
 let canvas_w = 1;
 let canvas_h = 1;
 
+// Smooth wheel-zoom preview state
+let renderEpochZoom = 1.0;  // zoom_factor at last render() call
+let displayScale    = 1.0;  // zoom_factor / renderEpochZoom — draw-time multiplier
+let focusCx         = 0;    // screen coords of last wheel focus
+let focusCy         = 0;
+
 // Integer world-pixel offset of viewport top-left.
 let panX = 0;
 let panY = 0;
@@ -59,8 +65,9 @@ function applyCSS() {
 
 // ── RAF loop ──────────────────────────────────────────────────────────────────
 
-let panDirty  = false;
-let zoomDirty = false;
+let panDirty     = false;
+let zoomDirty    = false;
+let previewDirty = false;
 
 function makeRenderState() {
   return {
@@ -77,10 +84,15 @@ function makeRenderState() {
 
 function rafLoop() {
   if (zoomDirty) {
-    zoomDirty = false;
-    panDirty  = false;
+    zoomDirty    = false;
+    previewDirty = false;
+    panDirty     = false;
     cssDx = 0; cssDy = 0; applyCSS();
     renderer.render(makeRenderState(), panX, panY);
+    updateOverlay();
+  } else if (previewDirty) {
+    previewDirty = false;
+    renderer.previewWithTransform(panX, panY, displayScale, focusCx, focusCy);
     updateOverlay();
   } else if (panDirty || renderer.hasPendingPaints()) {
     panDirty = false;
@@ -234,18 +246,26 @@ function applyZoomState(factor, cx, cy) {
 let zoomTimer = null;
 const ZOOM_DEBOUNCE_MS = 100;
 
+function commitZoom() {
+  zoomTimer       = null;
+  renderEpochZoom = zoom_factor;
+  displayScale    = 1;
+  max_iter        = maxIter();
+  zoomDirty       = true;
+}
+
 function scheduleZoomCommit() {
   clearTimeout(zoomTimer);
-  zoomTimer = setTimeout(() => {
-    zoomTimer = null;
-    max_iter  = maxIter();
-    zoomDirty = true;
-  }, ZOOM_DEBOUNCE_MS);
+  zoomTimer = setTimeout(commitZoom, ZOOM_DEBOUNCE_MS);
 }
 
 canvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   applyZoomState(Math.pow(1.003, -e.deltaY), e.clientX, e.clientY);
+  displayScale = zoom_factor / renderEpochZoom;
+  focusCx      = e.clientX;
+  focusCy      = e.clientY;
+  previewDirty = true;
   scheduleZoomCommit();
 }, { passive: false });
 
@@ -253,10 +273,12 @@ canvas.addEventListener('wheel', (e) => {
 
 function zoomAt(factor, cx, cy) {
   clearTimeout(zoomTimer);
-  zoomTimer = null;
+  zoomTimer       = null;
   applyZoomState(factor, cx, cy);
-  max_iter  = maxIter();
-  zoomDirty = true;
+  renderEpochZoom = zoom_factor;
+  displayScale    = 1;
+  max_iter        = maxIter();
+  zoomDirty       = true;
 }
 
 canvas.addEventListener('dblclick', (e) => {
