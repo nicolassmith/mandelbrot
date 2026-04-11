@@ -27,6 +27,7 @@
       left: 50%;
       transform: translateX(-50%);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 12px;
       background: rgba(0, 0, 0, 0.62);
@@ -38,6 +39,19 @@
       white-space: nowrap;
       backdrop-filter: blur(6px);
       user-select: none;
+      /* Don't let the panel exceed the viewport width */
+      max-width: calc(100vw - 24px);
+    }
+
+    /* When the bar wraps to multiple lines, keep each row left-aligned */
+    @media (max-width: 520px) {
+      #overlay {
+        left: 12px;
+        right: 12px;
+        transform: none;
+        justify-content: flex-start;
+      }
+      .divider { display: none; }
     }
 
     .info-group {
@@ -92,12 +106,6 @@
 <canvas id="canvas"></canvas>
 
 <div id="overlay">
-  <!-- Zoom buttons -->
-  <button id="btn-zoom-in"  class="zoom-btn" title="Zoom in (×2)">+</button>
-  <button id="btn-zoom-out" class="zoom-btn" title="Zoom out (÷2)">−</button>
-
-  <div class="divider"></div>
-
   <!-- Center real -->
   <div class="info-group">
     <span class="info-label">Re</span>
@@ -119,6 +127,12 @@
     <span class="info-label">Zoom</span>
     <span class="info-value" id="info-zoom">1.000×</span>
   </div>
+
+  <div class="divider"></div>
+
+  <!-- Zoom buttons -->
+  <button id="btn-zoom-in"  class="zoom-btn" title="Zoom in (×2)">+</button>
+  <button id="btn-zoom-out" class="zoom-btn" title="Zoom out (÷2)">−</button>
 </div>
 
 <script type="module" src="./src/app.js"></script>
