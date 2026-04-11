@@ -92,6 +92,8 @@ function rafLoop() {
     updateOverlay();
   } else if (previewDirty) {
     previewDirty = false;
+    panDirty     = false;
+    cssDx = 0; cssDy = 0; applyCSS();  // flush any residual pan CSS translate
     renderer.previewWithTransform(panX, panY, displayScale, focusCx, focusCy);
     updateOverlay();
   } else if (panDirty || renderer.hasPendingPaints()) {
