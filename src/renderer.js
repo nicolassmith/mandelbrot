@@ -94,7 +94,9 @@ export class Renderer {
     this._queue = [];
     this._lastEnqueuedRange = null;
     this._pendingPaints.clear();
-    this._enqueueVisible(state, panX, panY);
+    // Skip pass=1 (8-pixel blocks) when a backdrop is active — the scaled
+    // backdrop looks better than pass=1, so start filling in at pass=2.
+    this._enqueueVisible(state, panX, panY, this._backdrop ? 2 : 1);
     this._repaintCanvas();
     this._dispatch();
   }
@@ -198,7 +200,7 @@ export class Renderer {
            r.txMax > lr.txMax || r.tyMax > lr.tyMax;
   }
 
-  _enqueueVisible(state, panX, panY) {
+  _enqueueVisible(state, panX, panY, minPass = 1) {
     const range = this._tileRange(state, panX, panY);
     this._lastEnqueuedRange = range;
     const { txMin, tyMin, txMax, tyMax } = range;
@@ -212,6 +214,7 @@ export class Renderer {
         // hasCached=0 means completely empty (no data from any pass/epoch) → sorts first.
         const hasCached = PASSES.some(p => this._cache.has(this._passKey(tx, ty, p))) ? 1 : 0;
         for (const pass of PASSES) {
+          if (pass < minPass) continue;
           const pk = this._passKey(tx, ty, pass);
           const cached = this._cache.get(pk);
           if (cached && cached.epoch === this._epoch) continue;
