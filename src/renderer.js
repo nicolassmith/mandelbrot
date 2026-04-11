@@ -234,8 +234,10 @@ export class Renderer {
     }
 
     // Breadth-first by pass, with empty tiles before already-previewed tiles.
+    // Replace (not append) so pan doesn't leave old pass=2/3 refinements ahead
+    // of new pass=1 tiles for blank areas in the freshly revealed region.
     toEnqueue.sort((a, b) => a.pass - b.pass || a.hasCached - b.hasCached || a.dist - b.dist);
-    this._queue.push(...toEnqueue);
+    this._queue = toEnqueue;
   }
 
   _dispatch() {
