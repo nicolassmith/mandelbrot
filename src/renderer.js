@@ -7,10 +7,11 @@
 //    Tile (tx,ty) draws at screen (tx*TILE - panX, ty*TILE - panY).
 //
 // Zoom flow:
-//  1. Caller accumulates cssScale and calls bakeTransform() to bake it into pixels.
-//  2. render() is called: epoch++, tiles re-queued. Canvas shows baked content.
-//  3. New tiles arrive and are painted ON TOP of baked content via flush().
-//     (No full-clear between zoom and tile arrival — baked image persists.)
+//  render() increments the epoch and repaints from cache immediately so the
+//  canvas always shows something (old tiles at old detail level). New tiles
+//  stream in and are painted on top via flush() as they arrive.
+//  previewAt() repaints from cache without changing the epoch — used during
+//  wheel debounce for fast visual feedback between full renders.
 //
 // Pan flow:
 //  flush() detects panX/panY change → full repaint from cache at new positions.
@@ -26,9 +27,6 @@ export class Renderer {
   constructor(canvas) {
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
-
-    // Scratch buffer for bakeTransform
-    this._bakeBuf = new OffscreenCanvas(1, 1);
 
     // Worker pool
     this._workers = [];
@@ -66,34 +64,9 @@ export class Renderer {
 
   // ── Public API ──────────────────────────────────────────────────────────────
 
-  // Bake the current CSS visual transform into canvas pixels so the canvas
-  // already shows the correct (approximately) content when the CSS is reset.
-  // CSS transform was: transformOrigin=(ox,oy), transform=translate(dx,dy) scale(s)
-  // Equivalent canvas affine: setTransform(s, 0, 0, s, dx*s+ox*(1-s), dy*s+oy*(1-s))
-  bakeTransform(dx, dy, scale, ox, oy) {
-    if (dx === 0 && dy === 0 && scale === 1) return;
-
-    const { canvas, ctx } = this;
-    const w = canvas.width, h = canvas.height;
-
-    this._bakeBuf.width  = w;
-    this._bakeBuf.height = h;
-    this._bakeBuf.getContext('2d').drawImage(canvas, 0, 0);
-
-    ctx.fillStyle = '#111';
-    ctx.fillRect(0, 0, w, h);
-    ctx.setTransform(scale, 0, 0, scale,
-      dx * scale + ox * (1 - scale),
-      dy * scale + oy * (1 - scale));
-    ctx.drawImage(this._bakeBuf, 0, 0);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-  }
-
-  // Called on zoom or resize: new epoch, clears queue, re-enqueues all tiles.
-  // Does NOT repaint the canvas — caller has already baked the CSS transform.
-  // Only repaints if canvas size changed (browser clears canvas on resize).
+  // Called on zoom or resize: new epoch, repaints from cache immediately so
+  // cached tiles fill the viewport, then re-queues tiles for recomputation.
   render(state, panX, panY) {
-    const prev = this._state;
     this._state = { ...state };
     this.panX = panX;
     this.panY = panY;
@@ -104,12 +77,20 @@ export class Renderer {
     this._pendingPaints.clear();
     this._enqueueVisible(state, panX, panY);
 
-    // Canvas is cleared by browser on resize — repaint from cache immediately
-    if (!prev || prev.canvas_w !== state.canvas_w || prev.canvas_h !== state.canvas_h) {
-      this._repaintCanvas();
-    }
+    // Always repaint from cache so the viewport is never black after zoom.
+    this._repaintCanvas();
 
     this._dispatch();
+  }
+
+  // Fast preview: repaint from cache at a new pan/zoom position without
+  // changing the epoch or restarting tile computation. Used during wheel
+  // scroll debounce so each scroll event produces immediate visual feedback.
+  previewAt(panX, panY) {
+    if (!this._state) return;
+    this.panX = panX;
+    this.panY = panY;
+    this._repaintCanvas();
   }
 
   // Called every RAF frame. Paints newly arrived tiles on top of existing content.
@@ -130,8 +111,7 @@ export class Renderer {
       this._repaintCanvas();
       this._pendingPaints.clear();
     } else if (this._pendingPaints.size > 0) {
-      // Paint only the newly arrived tiles ON TOP of existing canvas content.
-      // This preserves the baked zoom image and streams new tiles over it.
+      // Paint newly arrived tiles ON TOP of existing canvas content.
       for (const pk of this._pendingPaints) {
         const parts = pk.split(':');
         this._paintBestTile(parseInt(parts[0], 10), parseInt(parts[1], 10));
