@@ -1,13 +1,13 @@
 // Application state, navigation, and UI wiring.
 //
 // Zoom design:
-//  - No CSS transforms for zoom. On every zoom event the canvas is repainted
-//    directly from the world-space tile cache (same mechanism as pan), so
-//    cached tiles fill the full viewport with no black borders.
-//  - Wheel zoom: state updates each event, canvas preview refreshed each RAF
-//    frame, tile recomputation debounced 100 ms after scroll stops.
-//  - Discrete zoom (buttons, dblclick): immediate render() which repaints
-//    from cache then starts computing new tiles.
+//  - No CSS transforms for zoom. On every zoom commit the canvas is repainted
+//    directly from the world-space tile cache (same mechanism as pan).
+//  - Wheel zoom: applyZoomState() updates logical state each event; canvas is
+//    scaled via ctx.setTransform() each RAF frame; tile recomputation is
+//    debounced 100 ms after scrolling stops.
+//  - Discrete zoom (buttons, dblclick): 300 ms cubic ease-out animation via
+//    ctx.setTransform(), then render() commits new tiles at the correct level.
 //
 // Pan design:
 //  - Pan updates panX/panY (integer world-pixel offset) + CSS translate.
@@ -60,11 +60,21 @@ function applyCSS() {
   canvas.style.transform = `translate(${cssDx}px,${cssDy}px)`;
 }
 
+// ── Zoom visual state ─────────────────────────────────────────────────────────
+// displayScale = zoom_factor / renderEpochZoom: visual ratio since last render.
+// Drives ctx.setTransform() during scroll debounce and discrete animations.
+
+let renderEpochZoom = 1.0;  // zoom at which current epoch's tiles were computed
+let displayScale    = 1.0;  // visual multiplier for ctx.setTransform()
+let focusCx         = 0;    // last zoom focus (screen x)
+let focusCy         = 0;    // last zoom focus (screen y)
+let zoomAnim        = null; // { t0, duration, factor, cx, cy } for discrete zoom
+
 // ── RAF loop ──────────────────────────────────────────────────────────────────
 
 let panDirty     = false;
 let zoomDirty    = false;  // full render: new epoch + repaint from cache
-let previewDirty = false;  // fast preview: repaint from cache, no epoch change
+let previewDirty = false;  // fast preview: repaint from cache with transform
 
 function makeRenderState() {
   return {
@@ -79,24 +89,55 @@ function makeRenderState() {
   };
 }
 
-function rafLoop() {
-  // Priority 1: commit a full zoom render (new epoch, new tiles, repaint cache)
-  if (zoomDirty) {
+function rafLoop(timestamp) {
+  // Priority 1: drive discrete zoom animation (cubic ease-out)
+  if (zoomAnim) {
+    const t        = Math.min((timestamp - zoomAnim.t0) / zoomAnim.duration, 1);
+    const eased    = 1 - Math.pow(1 - t, 3);
+    const curScale = zoomAnim.startScale + (zoomAnim.endScale - zoomAnim.startScale) * eased;
+
+    if (t >= 1) {
+      // Animation complete — commit the logical zoom, then render with the
+      // final scale passed explicitly so the initial cache repaint is visually
+      // identical to the last animation frame (no implicit _displayScale state).
+      const finalScale = zoomAnim.endScale;
+      const finalCx    = zoomAnim.cx;
+      const finalCy    = zoomAnim.cy;
+      applyZoomState(finalScale, finalCx, finalCy);
+      renderEpochZoom = zoom_factor;
+      displayScale    = 1;
+      max_iter        = maxIter();
+      zoomAnim        = null;
+      zoomDirty       = false;
+      previewDirty    = false;
+      panDirty        = false;
+      cssDx = 0; cssDy = 0; applyCSS();
+      renderer.render(makeRenderState(), panX, panY, finalScale, finalCx, finalCy);
+      updateOverlay();
+    } else {
+      renderer.previewWithTransform(panX, panY, curScale, zoomAnim.cx, zoomAnim.cy);
+      updateOverlay();
+    }
+  }
+
+  // Priority 2: commit a full zoom render (new epoch, new tiles, repaint cache)
+  // Fired by resize, URL load, wheel-zoom debounce — not by animation end.
+  if (zoomDirty && !zoomAnim) {
     zoomDirty    = false;
     previewDirty = false;
     panDirty     = false;
-    max_iter     = maxIter();
+    cssDx = 0; cssDy = 0; applyCSS();
     renderer.render(makeRenderState(), panX, panY);
     updateOverlay();
 
-  // Priority 2: fast cache preview during wheel scroll debounce
-  } else if (previewDirty) {
+  // Priority 3: wheel scroll preview via canvas transform
+  } else if (previewDirty && !zoomAnim) {
     previewDirty = false;
-    renderer.previewAt(panX, panY);
+    renderer.previewWithTransform(panX, panY, displayScale, focusCx, focusCy);
     updateOverlay();
 
-  // Priority 3: pan move or new tile arrivals
-  } else if (panDirty || renderer.hasPendingPaints()) {
+  // Priority 4: pan move or new tile arrivals (only when no zoom activity)
+  } else if (!zoomAnim && (panDirty || renderer.hasPendingPaints())) {
     panDirty = false;
     cssDx = 0; cssDy = 0;
     applyCSS();
@@ -136,15 +177,20 @@ onResize();
 
 // ── URL state ─────────────────────────────────────────────────────────────────
 
+let _urlThrottleTimer = null;
 function updateURL() {
-  const ps = pixelSize();
-  const center_re = world_origin_re[0] + world_origin_re[1] + (panX + canvas_w / 2) * ps;
-  const center_im = world_origin_im[0] + world_origin_im[1] - (panY + canvas_h / 2) * ps;
-  const params = new URLSearchParams();
-  params.set('re',   center_re.toPrecision(16));
-  params.set('im',   center_im.toPrecision(16));
-  params.set('zoom', zoom_factor.toPrecision(16));
-  history.replaceState(null, '', '?' + params.toString());
+  if (_urlThrottleTimer !== null) return;
+  _urlThrottleTimer = setTimeout(() => {
+    _urlThrottleTimer = null;
+    const ps = pixelSize();
+    const center_re = world_origin_re[0] + world_origin_re[1] + (panX + canvas_w / 2) * ps;
+    const center_im = world_origin_im[0] + world_origin_im[1] - (panY + canvas_h / 2) * ps;
+    const params = new URLSearchParams();
+    params.set('re',   center_re.toPrecision(16));
+    params.set('im',   center_im.toPrecision(16));
+    params.set('zoom', zoom_factor.toPrecision(16));
+    history.replaceState(null, '', '?' + params.toString());
+  }, 500);
 }
 
 function loadFromURL() {
@@ -164,7 +210,11 @@ function loadFromURL() {
     world_origin_im = [im + (panY + canvas_h / 2) * ps, 0.0];
     changed = true;
   }
-  if (changed) { max_iter = maxIter(); zoomDirty = true; }
+  if (changed) {
+    max_iter = maxIter();
+    renderEpochZoom = zoom_factor;
+    zoomDirty = true;
+  }
 }
 
 loadFromURL();  // after onResize() has set canvas_w/h and panX/panY
@@ -235,26 +285,65 @@ function applyZoomState(factor, cx, cy) {
   world_origin_im = dd_add(world_origin_im, [-wy * dps, 0.0]);
 }
 
-// ── Wheel zoom (preview each RAF frame; tile recompute debounced 100 ms) ──────
+// ── Wheel zoom (canvas transform preview; tile recompute debounced 100 ms) ────
 
 let zoomTimer = null;
 const ZOOM_DEBOUNCE_MS = 100;
 
-canvas.addEventListener('wheel', (e) => {
-  e.preventDefault();
-  applyZoomState(Math.pow(1.003, -e.deltaY), e.clientX, e.clientY);
+function applyZoomWheel(factor, cx, cy) {
+  // Cancel any running discrete animation — wheel takes over immediately.
+  if (zoomAnim) {
+    zoomAnim = null;
+    renderEpochZoom = zoom_factor;
+    displayScale = 1;
+  }
+  applyZoomState(factor, cx, cy);
+  // Compute displayScale from actual zoom_factor to correctly handle clamping.
+  displayScale = zoom_factor / renderEpochZoom;
+  focusCx = cx;
+  focusCy = cy;
   previewDirty = true;
   clearTimeout(zoomTimer);
-  zoomTimer = setTimeout(() => { zoomTimer = null; zoomDirty = true; }, ZOOM_DEBOUNCE_MS);
+  zoomTimer = setTimeout(commitZoom, ZOOM_DEBOUNCE_MS);
+}
+
+function commitZoom() {
+  zoomTimer       = null;
+  renderEpochZoom = zoom_factor;
+  displayScale    = 1;
+  max_iter        = maxIter();
+  zoomDirty       = true;
+}
+
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  applyZoomWheel(Math.pow(1.003, -e.deltaY), e.clientX, e.clientY);
 }, { passive: false });
 
-// ── Discrete zoom (immediate render: cache repaint + new tiles) ───────────────
+// ── Discrete zoom (300 ms animation via canvas transform) ─────────────────────
 
 function applyZoomDiscrete(factor, cx, cy) {
   clearTimeout(zoomTimer);
   zoomTimer = null;
-  applyZoomState(factor, cx, cy);
-  zoomDirty = true;
+
+  let startScale = 1;
+  if (zoomAnim) {
+    // Compute where the current animation is right now and chain from that visual
+    // position. This prevents the snap-to-1 that occurs when a new animation always
+    // starts its curScale at 1 regardless of where the old one was.
+    const t = Math.min((performance.now() - zoomAnim.t0) / zoomAnim.duration, 1);
+    const eased = 1 - Math.pow(1 - t, 3);
+    startScale = zoomAnim.startScale + (zoomAnim.endScale - zoomAnim.startScale) * eased;
+    // Keep renderEpochZoom at its original value — tiles stay valid relative to it.
+  } else {
+    // Fresh animation — sync renderEpochZoom to current logical zoom.
+    renderEpochZoom = zoom_factor;
+    displayScale    = 1;
+  }
+
+  focusCx = cx;
+  focusCy = cy;
+  zoomAnim = { t0: performance.now(), duration: 300, startScale, endScale: startScale * factor, cx, cy };
 }
 
 canvas.addEventListener('dblclick', (e) => {
