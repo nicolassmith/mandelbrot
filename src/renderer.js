@@ -55,10 +55,17 @@ export class Renderer {
     this.panX = 0;
     this.panY = 0;
 
-    // Canvas-transform preview state (wheel zoom)
+    // Canvas-transform preview state (wheel scroll burst)
     this._displayScale = 1;
     this._displayOx    = 0;
     this._displayOy    = 0;
+
+    // Backdrop: snapshot of canvas taken at zoom-command time, drawn scaled
+    // while new-epoch tiles stream in and replace it progressively.
+    this._backdrop      = null;
+    this._backdropScale = 1;
+    this._backdropOx    = 0;
+    this._backdropOy    = 0;
 
     this.ctx.fillStyle = '#111';
     this.ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -75,6 +82,13 @@ export class Renderer {
     this._displayScale = 1;
     this._displayOx    = 0;
     this._displayOy    = 0;
+
+    // Drop a stale backdrop if the canvas was resized (dimensions mismatch).
+    if (this._backdrop &&
+        (this._backdrop.width !== state.canvas_w ||
+         this._backdrop.height !== state.canvas_h)) {
+      this._backdrop = null;
+    }
 
     this._epoch++;
     this._queue = [];
@@ -94,7 +108,27 @@ export class Renderer {
     this._displayScale = scale;
     this._displayOx    = ox;
     this._displayOy    = oy;
+    this._backdrop     = null; // live wheel preview overrides any static backdrop
     this._repaintCanvas();
+  }
+
+  // Snapshot the current canvas and store it as a scaled backdrop.
+  // Call this BEFORE applyZoomState / render() so the snapshot captures the
+  // pre-commit (or pre-discrete-zoom) visual state.
+  // scale/ox/oy: how to draw the snapshot when used as a background.
+  //   scale=1, ox=0, oy=0  → snapshot already shows the correct scaled view
+  //                           (used after a wheel burst where previewWithTransform ran)
+  //   scale=factor, ox/oy  → snapshot is at original zoom; scale it by factor around ox/oy
+  //                           (used for discrete zoom before applyZoomState)
+  startZoomPreview(scale, ox, oy) {
+    if (!this._state) return;
+    const { canvas_w, canvas_h } = this._state;
+    const bk = new OffscreenCanvas(canvas_w, canvas_h);
+    bk.getContext('2d').drawImage(this.canvas, 0, 0);
+    this._backdrop      = bk;
+    this._backdropScale = scale;
+    this._backdropOx    = ox;
+    this._backdropOy    = oy;
   }
 
   // Called every RAF frame. Paints newly arrived tiles on top of existing content.
@@ -107,6 +141,8 @@ export class Renderer {
     this.panY = panY;
 
     if (panChanged) {
+      // Drop backdrop on pan — it was captured at the old pan position.
+      this._backdrop = null;
       if (this._needsNewTiles(panX, panY)) {
         this._enqueueVisible(this._state, panX, panY);
         this._dispatch();
@@ -115,16 +151,25 @@ export class Renderer {
       this._repaintCanvas();
       this._pendingPaints.clear();
     } else if (this._pendingPaints.size > 0) {
-      // Paint newly arrived tiles ON TOP of existing canvas content.
-      const s  = this._displayScale;
-      const ox = this._displayOx;
-      const oy = this._displayOy;
-      if (s !== 1) this.ctx.setTransform(s, 0, 0, s, ox * (1 - s), oy * (1 - s));
-      for (const pk of this._pendingPaints) {
-        const parts = pk.split(':');
-        this._paintBestTile(parseInt(parts[0], 10), parseInt(parts[1], 10));
+      if (this._backdrop) {
+        // Backdrop active: paint only current-epoch tiles so they replace the
+        // backdrop without disturbing old-epoch tiles that are at wrong positions.
+        for (const pk of this._pendingPaints) {
+          const parts = pk.split(':');
+          this._paintCurrentEpochTile(parseInt(parts[0], 10), parseInt(parts[1], 10));
+        }
+      } else {
+        // Normal: paint newly arrived tiles on top with wheel-preview transform.
+        const s  = this._displayScale;
+        const ox = this._displayOx;
+        const oy = this._displayOy;
+        if (s !== 1) this.ctx.setTransform(s, 0, 0, s, ox * (1 - s), oy * (1 - s));
+        for (const pk of this._pendingPaints) {
+          const parts = pk.split(':');
+          this._paintBestTile(parseInt(parts[0], 10), parseInt(parts[1], 10));
+        }
+        if (s !== 1) this.ctx.setTransform(1, 0, 0, 1, 0, 0);
       }
-      if (s !== 1) this.ctx.setTransform(1, 0, 0, 1, 0, 0);
       this._pendingPaints.clear();
     }
   }
@@ -249,32 +294,41 @@ export class Renderer {
   _repaintCanvas() {
     const { canvas_w, canvas_h } = this._state;
     const { panX, panY } = this;
-    const s  = this._displayScale;
-    const ox = this._displayOx;
-    const oy = this._displayOy;
 
-    // Reset transform BEFORE clearing — critical to prevent snap-back.
+    // Always clear the full canvas first (identity transform).
     this.ctx.setTransform(1, 0, 0, 1, 0, 0);
     this.ctx.fillStyle = '#111';
     this.ctx.fillRect(0, 0, canvas_w, canvas_h);
-
-    if (s !== 1) {
-      this.ctx.setTransform(s, 0, 0, s, ox * (1 - s), oy * (1 - s));
-    }
 
     const txMin = Math.floor(panX / TILE) - 1;
     const tyMin = Math.floor(panY / TILE) - 1;
     const txMax = Math.floor((panX + canvas_w - 1) / TILE) + 1;
     const tyMax = Math.floor((panY + canvas_h - 1) / TILE) + 1;
 
-    for (let ty = tyMin; ty <= tyMax; ty++) {
-      for (let tx = txMin; tx <= txMax; tx++) {
-        this._paintBestTile(tx, ty);
-      }
-    }
-
-    if (s !== 1) {
+    if (this._backdrop) {
+      // Draw the backdrop (pre-zoom snapshot) scaled around the focus point.
+      const s  = this._backdropScale;
+      const ox = this._backdropOx;
+      const oy = this._backdropOy;
+      if (s !== 1) this.ctx.setTransform(s, 0, 0, s, ox * (1 - s), oy * (1 - s));
+      this.ctx.drawImage(this._backdrop, 0, 0);
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+      // Paint current-epoch tiles at scale=1 on top — they're correct for the
+      // new zoom level and progressively replace the backdrop.
+      for (let ty = tyMin; ty <= tyMax; ty++)
+        for (let tx = txMin; tx <= txMax; tx++)
+          this._paintCurrentEpochTile(tx, ty);
+    } else {
+      // Normal repaint: wheel-preview transform (if active) + best available tiles.
+      const s  = this._displayScale;
+      const ox = this._displayOx;
+      const oy = this._displayOy;
+      if (s !== 1) this.ctx.setTransform(s, 0, 0, s, ox * (1 - s), oy * (1 - s));
+      for (let ty = tyMin; ty <= tyMax; ty++)
+        for (let tx = txMin; tx <= txMax; tx++)
+          this._paintBestTile(tx, ty);
+      if (s !== 1) this.ctx.setTransform(1, 0, 0, 1, 0, 0);
     }
   }
 
@@ -284,6 +338,20 @@ export class Renderer {
     for (const pass of [3, 2, 1]) {
       const entry = this._cache.get(this._passKey(tx, ty, pass));
       if (entry) {
+        this.ctx.drawImage(entry.offscreen, screenX, screenY);
+        return;
+      }
+    }
+  }
+
+  // Like _paintBestTile but only draws tiles from the current epoch.
+  // Used during backdrop mode so old-epoch tiles don't overwrite the backdrop.
+  _paintCurrentEpochTile(tx, ty) {
+    const screenX = tx * TILE - this.panX;
+    const screenY = ty * TILE - this.panY;
+    for (const pass of [3, 2, 1]) {
+      const entry = this._cache.get(this._passKey(tx, ty, pass));
+      if (entry && entry.epoch === this._epoch) {
         this.ctx.drawImage(entry.offscreen, screenX, screenY);
         return;
       }

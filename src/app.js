@@ -197,6 +197,10 @@ canvas.addEventListener('pointermove', (e) => {
     const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
     if (lastPinchDist !== null && dist > 0) {
       applyZoomState(dist / lastPinchDist, canvas_w / 2, canvas_h / 2);
+      displayScale = zoom_factor / renderEpochZoom;
+      focusCx      = canvas_w / 2;
+      focusCy      = canvas_h / 2;
+      previewDirty = true;
       scheduleZoomCommit();
     }
     lastPinchDist = dist;
@@ -247,7 +251,10 @@ let zoomTimer = null;
 const ZOOM_DEBOUNCE_MS = 100;
 
 function commitZoom() {
-  zoomTimer       = null;
+  zoomTimer = null;
+  // Snapshot canvas while it still shows the scaled preview; render() will
+  // use this as a backdrop while new-epoch tiles stream in.
+  renderer.startZoomPreview(1, 0, 0);
   renderEpochZoom = zoom_factor;
   displayScale    = 1;
   max_iter        = maxIter();
@@ -273,7 +280,11 @@ canvas.addEventListener('wheel', (e) => {
 
 function zoomAt(factor, cx, cy) {
   clearTimeout(zoomTimer);
-  zoomTimer       = null;
+  zoomTimer = null;
+  // Snapshot BEFORE applyZoomState: canvas shows current (pre-zoom) state.
+  // render() will draw this snapshot scaled by factor around (cx,cy) as a
+  // backdrop while new tiles compute.
+  renderer.startZoomPreview(factor, cx, cy);
   applyZoomState(factor, cx, cy);
   renderEpochZoom = zoom_factor;
   displayScale    = 1;
