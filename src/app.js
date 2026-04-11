@@ -174,17 +174,38 @@ function loadFromURL() {
 
 loadFromURL();  // after onResize() has set canvas_w/h and panX/panY
 
-// ── Pan ───────────────────────────────────────────────────────────────────────
+// ── Pan + rectangle selection ─────────────────────────────────────────────────
 
 let pointers      = new Map();
 let lastPinchDist = null;
 
+// Rectangle-selection state (shift+drag)
+const selEl  = document.getElementById('sel-rect');
+let selStart = null;   // { x, y, pointerId } while dragging a selection
+
+function updateSelRect(x1, y1, x2, y2) {
+  selEl.style.left   = Math.min(x1, x2) + 'px';
+  selEl.style.top    = Math.min(y1, y2) + 'px';
+  selEl.style.width  = Math.abs(x2 - x1) + 'px';
+  selEl.style.height = Math.abs(y2 - y1) + 'px';
+}
+
 canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId);
-  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (e.shiftKey) {
+    selStart = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    updateSelRect(e.clientX, e.clientY, e.clientX, e.clientY);
+    selEl.style.display = 'block';
+  } else {
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  }
 });
 
 canvas.addEventListener('pointermove', (e) => {
+  if (selStart && e.pointerId === selStart.pointerId) {
+    updateSelRect(selStart.x, selStart.y, e.clientX, e.clientY);
+    return;
+  }
   if (!pointers.has(e.pointerId)) return;
 
   const prev = pointers.get(e.pointerId);
@@ -220,11 +241,27 @@ canvas.addEventListener('pointermove', (e) => {
   }
 });
 
-canvas.addEventListener('pointerup',     (e) => {
+canvas.addEventListener('pointerup', (e) => {
+  if (selStart && e.pointerId === selStart.pointerId) {
+    selEl.style.display = 'none';
+    const rectW = Math.abs(e.clientX - selStart.x);
+    const rectH = Math.abs(e.clientY - selStart.y);
+    if (rectW > 10 && rectH > 10) {
+      zoomToRect(selStart.x, selStart.y, e.clientX, e.clientY);
+    }
+    selStart = null;
+    return;
+  }
   pointers.delete(e.pointerId);
   if (pointers.size < 2) lastPinchDist = null;
 });
+
 canvas.addEventListener('pointercancel', (e) => {
+  if (selStart && e.pointerId === selStart.pointerId) {
+    selEl.style.display = 'none';
+    selStart = null;
+    return;
+  }
   pointers.delete(e.pointerId);
 });
 
@@ -286,6 +323,28 @@ function zoomAt(factor, cx, cy) {
   // backdrop while new tiles compute.
   renderer.startZoomPreview(factor, cx, cy);
   applyZoomState(factor, cx, cy);
+  renderEpochZoom = zoom_factor;
+  displayScale    = 1;
+  max_iter        = maxIter();
+  zoomDirty       = true;
+}
+
+// Zoom so that the rectangle (x1,y1)→(x2,y2) fills the canvas.
+function zoomToRect(x1, y1, x2, y2) {
+  const rectW  = Math.abs(x2 - x1);
+  const rectH  = Math.abs(y2 - y1);
+  const cx     = (x1 + x2) / 2;
+  const cy     = (y1 + y2) / 2;
+  const factor = Math.min(canvas_w / rectW, canvas_h / rectH);
+
+  clearTimeout(zoomTimer);
+  zoomTimer = null;
+  // Backdrop: snapshot current canvas, draw it so the selection center (cx,cy)
+  // maps to canvas center (where the selection will end up after the pan).
+  renderer.startZoomPreview(factor, cx, cy, canvas_w / 2, canvas_h / 2);
+  applyZoomState(factor, cx, cy);
+  panX += Math.round(cx - canvas_w / 2);
+  panY += Math.round(cy - canvas_h / 2);
   renderEpochZoom = zoom_factor;
   displayScale    = 1;
   max_iter        = maxIter();

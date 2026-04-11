@@ -62,10 +62,11 @@ export class Renderer {
 
     // Backdrop: snapshot of canvas taken at zoom-command time, drawn scaled
     // while new-epoch tiles stream in and replace it progressively.
+    // ctx.setTransform(_backdropScale, 0, 0, _backdropScale, _backdropTx, _backdropTy)
     this._backdrop      = null;
     this._backdropScale = 1;
-    this._backdropOx    = 0;
-    this._backdropOy    = 0;
+    this._backdropTx    = 0;
+    this._backdropTy    = 0;
 
     this.ctx.fillStyle = '#111';
     this.ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -114,23 +115,29 @@ export class Renderer {
     this._repaintCanvas();
   }
 
-  // Snapshot the current canvas and store it as a scaled backdrop.
-  // Call this BEFORE applyZoomState / render() so the snapshot captures the
-  // pre-commit (or pre-discrete-zoom) visual state.
-  // scale/ox/oy: how to draw the snapshot when used as a background.
-  //   scale=1, ox=0, oy=0  → snapshot already shows the correct scaled view
-  //                           (used after a wheel burst where previewWithTransform ran)
-  //   scale=factor, ox/oy  → snapshot is at original zoom; scale it by factor around ox/oy
-  //                           (used for discrete zoom before applyZoomState)
-  startZoomPreview(scale, ox, oy) {
+  // Snapshot the current canvas as a scaled backdrop used while new-epoch
+  // tiles stream in.  Call BEFORE applyZoomState / render().
+  //
+  // The backdrop is drawn with ctx.setTransform(scale, 0, 0, scale, tx, ty)
+  // where tx/ty are derived so that the source point (ox, oy) maps to the
+  // destination point (destX, destY) in the new view.
+  //
+  // Common callers:
+  //   startZoomPreview(1, 0, 0)          — snapshot already shows scaled view
+  //                                         (wheel burst commit)
+  //   startZoomPreview(f, cx, cy)        — snapshot scaled f× around (cx,cy)
+  //                                         (button / dblclick zoom)
+  //   startZoomPreview(f, cx,cy, w/2,h/2) — snapshot scaled, src→dst remap
+  //                                         (rect zoom: selection center → canvas center)
+  startZoomPreview(scale, ox, oy, destX = ox, destY = oy) {
     if (!this._state) return;
     const { canvas_w, canvas_h } = this._state;
     const bk = new OffscreenCanvas(canvas_w, canvas_h);
     bk.getContext('2d').drawImage(this.canvas, 0, 0);
     this._backdrop      = bk;
     this._backdropScale = scale;
-    this._backdropOx    = ox;
-    this._backdropOy    = oy;
+    this._backdropTx    = destX - scale * ox;
+    this._backdropTy    = destY - scale * oy;
   }
 
   // Called every RAF frame. Paints newly arrived tiles on top of existing content.
@@ -309,11 +316,11 @@ export class Renderer {
     const tyMax = Math.floor((panY + canvas_h - 1) / TILE) + 1;
 
     if (this._backdrop) {
-      // Draw the backdrop (pre-zoom snapshot) scaled around the focus point.
+      // Draw the backdrop (pre-zoom snapshot) with its stored transform.
       const s  = this._backdropScale;
-      const ox = this._backdropOx;
-      const oy = this._backdropOy;
-      if (s !== 1) this.ctx.setTransform(s, 0, 0, s, ox * (1 - s), oy * (1 - s));
+      const tx = this._backdropTx;
+      const ty = this._backdropTy;
+      this.ctx.setTransform(s, 0, 0, s, tx, ty);
       this.ctx.drawImage(this._backdrop, 0, 0);
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
 
