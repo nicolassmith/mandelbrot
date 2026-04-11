@@ -6,10 +6,13 @@
 //  - panX/panY (integer): world-pixel of viewport top-left.
 //    Tile (tx,ty) draws at screen (tx*TILE - panX, ty*TILE - panY).
 //
-// Zoom flow:
-//  render() increments the epoch, cancels in-flight work, repaints from cache
-//  immediately (so the canvas always shows something), then queues new tiles.
-//  flush() paints newly arrived tiles on top as they stream in.
+// Zoom flow (two modes):
+//  Preview — previewWithTransform(): scales cached tiles via ctx.setTransform
+//    for instant visual feedback during wheel/pinch; no new epoch.
+//  Commit  — render(): backdrop snapshot drawn scaled as background; new epoch
+//    starts and tiles stream in at scale=1 replacing the backdrop progressively.
+//    Pass=1 (coarse) is skipped when a backdrop is active since the backdrop
+//    looks better.
 //
 // Pan flow:
 //  flush() detects panX/panY change → full repaint from cache at new positions.
@@ -118,17 +121,15 @@ export class Renderer {
   // Snapshot the current canvas as a scaled backdrop used while new-epoch
   // tiles stream in.  Call BEFORE applyZoomState / render().
   //
-  // The backdrop is drawn with ctx.setTransform(scale, 0, 0, scale, tx, ty)
-  // where tx/ty are derived so that the source point (ox, oy) maps to the
-  // destination point (destX, destY) in the new view.
+  // The backdrop is drawn with ctx.setTransform(scale, 0, 0, scale, btx, bty)
+  // where btx/bty map source point (ox, oy) to destination (destX, destY):
+  //   btx = destX - scale * ox,  bty = destY - scale * oy
   //
   // Common callers:
-  //   startZoomPreview(1, 0, 0)          — snapshot already shows scaled view
-  //                                         (wheel burst commit)
-  //   startZoomPreview(f, cx, cy)        — snapshot scaled f× around (cx,cy)
-  //                                         (button / dblclick zoom)
-  //   startZoomPreview(f, cx,cy, w/2,h/2) — snapshot scaled, src→dst remap
-  //                                         (rect zoom: selection center → canvas center)
+  //   startZoomPreview(1, 0, 0)       — scale=1, identity: snapshot already
+  //                                     shows the scaled view (wheel commit)
+  //   startZoomPreview(f, cx, cy)     — snapshot scaled f× around (cx, cy)
+  //                                     (button / dblclick zoom)
   startZoomPreview(scale, ox, oy, destX = ox, destY = oy) {
     if (!this._state) return;
     const { canvas_w, canvas_h } = this._state;
@@ -317,10 +318,8 @@ export class Renderer {
 
     if (this._backdrop) {
       // Draw the backdrop (pre-zoom snapshot) with its stored transform.
-      const s  = this._backdropScale;
-      const tx = this._backdropTx;
-      const ty = this._backdropTy;
-      this.ctx.setTransform(s, 0, 0, s, tx, ty);
+      this.ctx.setTransform(this._backdropScale, 0, 0, this._backdropScale,
+                            this._backdropTx, this._backdropTy);
       this.ctx.drawImage(this._backdrop, 0, 0);
       this.ctx.setTransform(1, 0, 0, 1, 0, 0);
 

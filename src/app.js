@@ -1,11 +1,13 @@
 // Application state, navigation, and UI wiring.
 //
 // Zoom design:
-//  - No canvas transforms for zoom. Every zoom is an immediate commit: new
-//    epoch, repaint from cache, new tiles stream in.
-//  - Wheel zoom: accumulate zoom state each event, commit 100 ms after
-//    scrolling stops so tiles only load once per scroll burst.
-//  - Discrete zoom (buttons, dblclick): immediate commit.
+//  - Wheel / pinch: each event calls applyZoomState (updates zoom_factor +
+//    world_origin) and sets previewDirty. RAF calls previewWithTransform which
+//    scales cached tiles via ctx.setTransform for immediate visual feedback.
+//    100 ms after the last event, commitZoom snapshots the canvas as a backdrop
+//    and triggers a new render epoch; new tiles stream in replacing the backdrop.
+//  - Discrete zoom (buttons, dblclick): snapshot backdrop, applyZoomState,
+//    new epoch immediately — no live preview, direct to backdrop+fill.
 //
 // Pan design:
 //  - Pan updates panX/panY (integer world-pixel offset) + CSS translate.
@@ -186,7 +188,6 @@ loadFromURL();  // after onResize() has set canvas_w/h and panX/panY
 
 let pointers      = new Map();
 let lastPinchDist = null;
-let lastPinchMid  = null;   // { x, y } midpoint of the two fingers
 
 canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId);
@@ -216,11 +217,9 @@ canvas.addEventListener('pointermove', (e) => {
       scheduleZoomCommit();
     }
     lastPinchDist = dist;
-    lastPinchMid  = { x: midX, y: midY };
 
   } else if (pointers.size === 1) {
     lastPinchDist = null;
-    lastPinchMid  = null;
 
     panX -= dx;
     panY -= dy;
@@ -236,7 +235,7 @@ canvas.addEventListener('pointermove', (e) => {
 
 canvas.addEventListener('pointerup',     (e) => {
   pointers.delete(e.pointerId);
-  if (pointers.size < 2) { lastPinchDist = null; lastPinchMid = null; }
+  if (pointers.size < 2) lastPinchDist = null;
 });
 canvas.addEventListener('pointercancel', (e) => {
   pointers.delete(e.pointerId);
